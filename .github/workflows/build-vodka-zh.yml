@@ -1,0 +1,60 @@
+name: Build VODKA zh-CN Overlay
+
+on:
+  push:
+    branches:
+      - overlay/zh-CN-zh-TW
+  workflow_dispatch:
+
+jobs:
+  build-vodka:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout PR #274 branch
+        uses: actions/checkout@v4
+
+      - name: Verify Rust toolchain and DXC
+        shell: pwsh
+        run: |
+          rustc --version
+          cargo --version
+          $kits = Join-Path ${env:ProgramFiles(x86)} "Windows Kits/10/bin"
+          $dxc = Get-ChildItem -Path $kits -Filter "dxc.exe" -Recurse -ErrorAction SilentlyContinue |
+            Where-Object { $_.Directory.Name -eq "x64" } |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1
+          if ($dxc) {
+            Write-Host "Found DXC: $($dxc.FullName)"
+            "DXC=$($dxc.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          } else {
+            Write-Host "DXC not found in Windows Kits, checking PATH..."
+            Get-Command dxc.exe -ErrorAction Stop
+          }
+
+      - name: Run PR #274 overlay i18n and layout unit tests
+        shell: pwsh
+        run: |
+          cargo test -p larp-gpu --lib overlay -- --nocapture
+
+      - name: Build release vodka.exe
+        shell: pwsh
+        run: |
+          $buildId = "29ed9c831173-" + (Get-Date -AsUTC -Format "yyyyMMddHHmmss")
+          Write-Host "VODKA_BUILD_ID=$buildId"
+          $env:VODKA_BUILD_ID = $buildId
+          cargo build --release -p larp
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          Copy-Item target/release/vodka.exe dist/vodka.exe
+          $hash = (Get-FileHash dist/vodka.exe -Algorithm SHA256).Hash
+          @("$hash  vodka.exe", "BUILD_ID=$buildId") | Set-Content -Path dist/sha256.txt -Encoding utf8
+          Get-Item dist/vodka.exe | Select-Object Name, Length
+          Write-Host "SHA256=$hash"
+
+      - name: Upload vodka.exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vodka-zh-overlay-win64
+          path: |
+            dist/vodka.exe
+            dist/sha256.txt
+          retention-days: 7
