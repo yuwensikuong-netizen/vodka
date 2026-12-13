@@ -108,7 +108,8 @@ jobs:
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.run_full_tests }}
         working-directory: build-src
         env:
-          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: ""
+          RUSTFLAGS: "-C target-cpu=x86-64"
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-cpu=x86-64"
         run: |
           $ErrorActionPreference = 'Stop'
           cargo test --locked --lib `
