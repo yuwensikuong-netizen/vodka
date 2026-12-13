@@ -1,4 +1,4 @@
-name: Build VODKA zh-CN Overlay
+name: Build VODKA v0.7.0 zh-CN Overlay
 
 on:
   push:
@@ -10,8 +10,56 @@ jobs:
   build-vodka:
     runs-on: windows-latest
     steps:
-      - name: Checkout PR #274 branch
-        uses: actions/checkout@v4
+      - name: Checkout v0.7.0 + PR #687 (zh-cn-overlay)
+        shell: pwsh
+        run: |
+          git init
+          git remote add origin https://github.com/LucianLuu/vodka.git
+          git fetch --depth 1 origin 5d4565408b6a1245c7a3f0662f2585bc6fe4d0dc
+          git checkout FETCH_HEAD
+          git log -1 --oneline
+
+      - name: Add F9 panel and pipeline banner Chinese strings to zh.rs
+        shell: pwsh
+        run: |
+          $p = 'crates/larp-gpu/src/overlay/zh.rs'
+          $c = [System.IO.File]::ReadAllText($p, [System.Text.UTF8Encoding]::new($false))
+          $anchor = '"title" => "游戏默认",'
+          if (-not $c.Contains($anchor)) { throw 'Anchor not found in zh.rs' }
+          $lines = @(
+            '"title" => "游戏默认",',
+            '        "Render" => "渲染",',
+            '        "1% low" => "1% 低帧",',
+            '        "0.1% low" => "0.1% 低帧",',
+            '        "longest" => "最长帧",',
+            '        "busiest thread" => "最忙线程",',
+            '        "RAM" => "内存",',
+            '        "VRAM" => "显存",',
+            '        "DXGI budget" => "显存预算",',
+            '        "shared" => "共享显存",',
+            '        "pipelines" => "渲染管线",',
+            '        "compiling" => "编译中",',
+            '        "Compiling pipelines" => "正在编译渲染管线",',
+            '        "streamed textures" => "流送纹理",',
+            '        "named by no pool" => "未入池",',
+            '        "texture objects" => "纹理对象",',
+            '        "title memory copies" => "游戏内存副本",',
+            '        "geometry pieces" => "几何片段",',
+            '        "the smaller ones" => "较小项",',
+            '        "heaps'' free space" => "堆空闲空间",',
+            '        "alias pool, shared" => "别名池（共享）",',
+            '        "ray tracing" => "光线追踪",',
+            '        "fed graphics heap" => "图形堆",',
+            '        "bind scratch, tables" => "绑定暂存与描述表",',
+            '        "sharpening" => "锐化",',
+            '        "upload, staging" => "上传与暂存",',
+            '        "read-backs" => "回读",',
+            '        "diagnostics" => "诊断",',
+            '        "frame warp" => "帧扭曲",'
+          )
+          $c = $c.Replace($anchor, ($lines -join "`n"))
+          [System.IO.File]::WriteAllText($p, $c, [System.Text.UTF8Encoding]::new($false))
+          Write-Host 'Patched zh.rs with F9 and pipeline banner Chinese labels.'
 
       - name: Verify Rust toolchain and DXC
         shell: pwsh
@@ -27,19 +75,19 @@ jobs:
             Write-Host "Found DXC: $($dxc.FullName)"
             "DXC=$($dxc.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           } else {
-            Write-Host "DXC not found in Windows Kits, checking PATH..."
             Get-Command dxc.exe -ErrorAction Stop
           }
 
-      - name: Run PR #274 overlay i18n and layout unit tests
+      - name: Run overlay and settings unit tests
         shell: pwsh
         run: |
           cargo test -p larp-gpu --lib overlay -- --nocapture
+          cargo test -p larp-hle --lib settings -- --nocapture
 
-      - name: Build release vodka.exe
+      - name: Build release vodka.exe (v0.7.0 + zh-CN F9/F10/banner)
         shell: pwsh
         run: |
-          $buildId = "29ed9c831173-" + (Get-Date -AsUTC -Format "yyyyMMddHHmmss")
+          $buildId = "5d4565408b-" + (Get-Date -AsUTC -Format "yyyyMMddHHmmss")
           Write-Host "VODKA_BUILD_ID=$buildId"
           $env:VODKA_BUILD_ID = $buildId
           cargo build --release -p larp
@@ -53,7 +101,7 @@ jobs:
       - name: Upload vodka.exe artifact
         uses: actions/upload-artifact@v4
         with:
-          name: vodka-zh-overlay-win64
+          name: vodka-v070-zh-overlay-win64
           path: |
             dist/vodka.exe
             dist/sha256.txt
