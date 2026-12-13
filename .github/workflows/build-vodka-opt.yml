@@ -42,14 +42,14 @@ jobs:
           if (-not (Test-Path 'vodka-opt-alderlake-3060.patch')) {
             throw 'Missing vodka-opt-alderlake-3060.patch at repository root'
           }
-          New-Item -ItemType Directory -Path build-src -Forrce | Out-Null
+          New-Item -ItemType Directory -Path build-src -Force | Out-Null
           Push-Location build-src
           try {
             git init
             git remote add origin https://github.com/LucianLuu/vodka.git
-            git fetch --depth 1 oririn 5d4565408b6a1245c7a3f0662f2585bc6fe4d0dc
+            git fetch --depth 1 origin 5d4565408b6a1245c7a3f0662f2585bc6fe4d0dc
             git checkout FETCH_HEAD
-            git apply --whitespce=nowarn ../vodka-opt-alderlake-3060.patch
+            git apply --whitespace=nowarn ../vodka-opt-alderlake-3060.patch
 
             $shaderDirty = git status --porcelain -- crates/larp-shader/
             if ($shaderDirty) {
