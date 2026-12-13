@@ -1,0 +1,158 @@
+name: Build VODKA v0.7.0 Alder Lake + RTX 3060 6GB Optimized
+
+on:
+  push:
+    branches:
+      - opt/alderlake-3060-1080p60
+  workflow_dispatch:
+    inputs:
+      build_tag:
+        description: "Optional build suffix tag (defaults to opt-alderlake-3060)"
+        required: false
+        default: "opt-alderlake-3060"
+      run_full_tests:
+        description: "Run full runtime unit test suite before release build"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-vodka-opt-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-vodka-opt:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout patch and workflow files
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Fetch VODKA v0.7.0 (5d4565408b) and apply verified patch
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not (Test-Path 'vodka-opt-alderlake-3060.patch')) {
+            throw 'Missing vodka-opt-alderlake-3060.patch at repository root'
+          }
+          New-Item -ItemType Directory -Path build-src -Forrce | Out-Null
+          Push-Location build-src
+          try {
+            git init
+            git remote add origin https://github.com/LucianLuu/vodka.git
+            git fetch --depth 1 oririn 5d4565408b6a1245c7a3f0662f2585bc6fe4d0dc
+            git checkout FETCH_HEAD
+            git apply --whitespce=nowarn ../vodka-opt-alderlake-3060.patch
+
+            $shaderDirty = git status --porcelain -- crates/larp-shader/
+            if ($shaderDirty) {
+              throw "Shader cache safety gate failed: crates/larp-shader modified: $shaderDirty"
+            }
+
+            $zh = [System.IO.File]::ReadAllText('crates/larp-gpu/src/overlay/zh.rs', [System.Text.UTF8Encoding]::new($false))
+            foreach ($anchor in @(
+              '"Render" => "渲染",',
+              '"1% low" => "1% 低帧",',
+              '"Compiling pipelines" => "正在编译渲染管线",',
+              '"streamed textures" => "流送纹理",',
+              '"frame warp" => "帧扭曲",'
+            )) {
+              if (-not $zh.Contains($anchor)) {
+                throw "Missing zh-CN label anchor in zh.rs: $anchor"
+              }
+            }
+            git status -sb
+          } finally {
+            Pop-Location
+          }
+
+      - name: Verify Rust toolchain, DXC, and Alder Lake target features (no AVX-512)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          rustc --version
+          cargo --version
+
+          $cfg = rustc --print cfg -C target-cpu=alderlake
+          foreach ($feat in @('avx2', 'fma', 'bmi1', 'bmi2', 'lzcnt', 'popcnt', 'f16c')) {
+            if (-not ($cfg -contains "target_feature=`"$feat`"")) {
+              throw "Expected target_feature=`"$feat`" missing from -C target-cpu=alderlake"
+            }
+          }
+          $avx512 = $cfg | Where-Object { $_ -like 'target_feature="avx512*' }
+          if ($avx512) {
+            throw "Unexpected AVX-512 features enabled on target-cpu=alderlake: $($avx512 -join ', ')"
+          }
+          Write-Host "Verified target-cpu=alderlake: AVX2/FMA/BMI1/BMI2/LZCNT/POPCNT/F16C ON, AVX-512 OFF."
+
+          $kits = Join-Path ${env:ProgramFiles(x86)} "Windows Kits/10/bin"
+          $dxc = Get-ChildItem -Path $kits -Filter "dxc.exe" -Recurse -ErrorAction SilentlyContinue |
+            Where-Object { $_.Directory.Name -eq "x64" } |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1
+          if ($dxc) {
+            Write-Host "Found DXC: $($dxc.FullName)"
+            "DXC=$($dxc.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          } else {
+            Get-Command dxc.exe -ErrorAction Stop
+          }
+
+      - name: Run unit tests (portable host flags for CI runner safety)
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.run_full_tests }}
+        working-directory: build-src
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: ""
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo test --locked --lib `
+            -p larp-core -p larp-loader -p larp-pipeline -p larp-formats `
+            -p larp-deflate -p larp-opus `
+            -p larp-gpu -p larp-shader -p larp-hle -p larp-game -p larp-ultrawide
+          cargo test --locked -p larp
+
+      - name: Build release vodka.exe (Alder Lake + Fat LTO + CGU=1)
+        working-directory: build-src
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Remove-Item Env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS -ErrorAction SilentlyContinue
+          Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
+
+          $shortSha = "5d4565408b"
+          $tag = "${{ inputs.build_tag }}"
+          if ([string]::IsNullOrWhiteSpace($tag)) { $tag = "opt-alderlake-3060" }
+          $buildId = "$tag-$shortSha-" + (Get-Date -AsUTC -Format "yyyyMMddHHmmss")
+          Write-Host "VODKA_BUILD_ID=$buildId"
+          $env:VODKA_BUILD_ID = $buildId
+
+          cargo build --locked --release -p larp
+
+          New-Item -ItemType Directory -Path ../dist -Force | Out-Null
+          Copy-Item target/release/vodka.exe ../dist/vodka.exe -Force
+
+          $item = Get-Item ../dist/vodka.exe
+          $hash = (Get-FileHash ../dist/vodka.exe -Algorithm SHA256).Hash
+          @(
+            "$hash  vodka.exe",
+            "BUILD_ID=$buildId",
+            "BASE_COMMIT=5d4565408b6a1245c7a3f0662f2585bc6fe4d0dc",
+            "SIZE_BYTES=$($item.Length)",
+            "PROFILE=release (lto=fat, codegen-units=1, target-cpu=alderlake)"
+          ) | Set-Content -Path ../dist/sha256.txt -Encoding utf8
+
+          $item | Select-Object Name, Length
+          Write-Host "SHA256=$hash"
+
+      - name: Upload optimized vodka.exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vodka-v070-opt-alderlake-3060-win64
+          path: |
+            dist/vodka.exe
+            dist/sha256.txt
+          retention-days: 14
