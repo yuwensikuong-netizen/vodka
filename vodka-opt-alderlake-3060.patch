@@ -1,0 +1,3976 @@
+diff --git a/.cargo/config.toml b/.cargo/config.toml
+index a285b02..1583949 100644
+--- a/.cargo/config.toml
++++ b/.cargo/config.toml
+@@ -3,3 +3,8 @@
+ # layer asks for none, and on Windows their set-up loads every module's
+ # symbols through DbgHelp and changes `_NT_SYMBOL_PATH`.
+ TRACY_CLIENT_SYS_CXXFLAGS = "-DTRACY_NO_CALLSTACK"
++
++[target.x86_64-pc-windows-msvc]
++# Target Intel Alder Lake (i5-12500H): enables AVX2/FMA/BMI1/BMI2/LZCNT/POPCNT/F16C
++# without AVX-512 (fused off on consumer Alder Lake).
++rustflags = ["-C", "target-cpu=alderlake"]
+diff --git a/Cargo.toml b/Cargo.toml
+index 61d133a..ff4a488 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -71,8 +71,11 @@ opt-level = 2
+ 
+ [profile.release]
+ debug = "line-tables-only"
+-# Whole-program Fat LTO across crates (`larp-hle` <-> `larp-gpu` hot path).
++# Whole-program Fat LTO across crates (`larp-hle` <-> `larp-gpu` hot path),
++# single codegen unit for maximum cross-module inlining (keeps default unwinding
++# so catch_unwind guards remain active).
+ lto = "fat"
++codegen-units = 1
+ 
+ # The development build: release code generation plus the `diagnostics`
+ # feature (`cargo build --profile diag -p larp --features diagnostics`),
+diff --git a/crates/larp-gpu/src/bufobj.rs b/crates/larp-gpu/src/bufobj.rs
+index bbe1927..c5dd344 100644
+--- a/crates/larp-gpu/src/bufobj.rs
++++ b/crates/larp-gpu/src/bufobj.rs
+@@ -65,18 +65,21 @@ pub(crate) mod seen;
+ #[cfg(feature = "diagnostics")]
+ pub(crate) mod rings;
+ 
+-/// `LARP_OBJECT_DIRECT=1` (opt-in, default off; LarpCity #5707): an
+-/// object's copy in CPU-mapped card memory (`D3D12_HEAP_TYPE_GPU_UPLOAD`),
+-/// written in place at a write lock's close where safe
+-/// (`crate::shadow::objdirect`). Read once.
++fn direct_wanted_from(value: Option<&str>) -> bool {
++    !value.is_some_and(|v| {
++        let v = v.trim();
++        v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false")
++    })
++}
++
++/// `LARP_OBJECT_DIRECT` (default on in this ReBAR-targeted build; set `0`/`off`/`false`
++/// to disable; LarpCity #5707): an object's copy in CPU-mapped card memory
++/// (`D3D12_HEAP_TYPE_GPU_UPLOAD`), written in place at a write lock's close where safe
++/// (`crate::shadow::objdirect`). Hosts without GPU upload heaps fall back automatically.
++/// Read once.
+ pub(crate) fn direct_wanted() -> bool {
+     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+-    *ON.get_or_init(|| {
+-        std::env::var("LARP_OBJECT_DIRECT").is_ok_and(|v| {
+-            let v = v.trim();
+-            v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
+-        })
+-    })
++    *ON.get_or_init(|| direct_wanted_from(std::env::var("LARP_OBJECT_DIRECT").ok().as_deref()))
+ }
+ 
+ /// The heap an object of the class lies in.
+@@ -1102,3 +1105,18 @@ pub(crate) fn report(frames: f64) {
+         ever[UNREADABLE],
+     );
+ }
++
++#[cfg(test)]
++mod direct_switch_tests {
++    use super::direct_wanted_from;
++
++    #[test]
++    fn object_direct_defaults_on_and_respects_opt_out() {
++        assert!(direct_wanted_from(None));
++        assert!(direct_wanted_from(Some("1")));
++        assert!(direct_wanted_from(Some("on")));
++        assert!(!direct_wanted_from(Some("0")));
++        assert!(!direct_wanted_from(Some(" off ")));
++        assert!(!direct_wanted_from(Some("FALSE")));
++    }
++}
+diff --git a/crates/larp-gpu/src/cardmem.rs b/crates/larp-gpu/src/cardmem.rs
+index c591cca..a8bc061 100644
+--- a/crates/larp-gpu/src/cardmem.rs
++++ b/crates/larp-gpu/src/cardmem.rs
+@@ -395,6 +395,7 @@ pub(crate) fn pressure_tick(frame: u64) {
+     let refused = refused_total.saturating_sub(*seen);
+     *seen = refused_total;
+     let card_over = figures().is_some_and(|f| f.used > f.target());
++    crate::sparse::set_tight(card_over);
+     let pool_milli = if budget == 0 { 0 } else { (u128::from(used) * 1000 / u128::from(budget)) as u64 };
+     if frame % SUMMARY_FRAMES == 0 {
+         summary(p.level, used, budget, refused);
+@@ -452,6 +453,11 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
+         .collect::<Vec<_>>()
+         .join(", ");
+     let free = mb(a.free[crate::hostmem::Place::Card as usize]);
++    // The geometry's chunk heaps and the chunks moved out of the emptiest
++    // (`crate::sparse` `moves`, LarpCity PR #5692).
++    let tile_heaps = crate::heaps::tile_heaps();
++    let tile_heaps_free = tile_heaps.iter().map(|&(_, free, _)| free).sum::<u64>();
++    let [chunks_moved, chunks_moved_bytes] = crate::sparse::moved();
+     tracing::info!(
+         pools = %pools,
+         free_in_layer_heaps_mb = free,
+@@ -465,6 +471,10 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
+         moved_mb = mb(moved_bytes),
+         dropped,
+         no_room,
++        chunk_heaps = tile_heaps.len(),
++        chunk_heaps_free_mb = mb(tile_heaps_free),
++        chunks_moved,
++        chunks_moved_mb = mb(chunks_moved_bytes),
+         pool_mb = mb(pool),
+         pool_budget_mb = mb(pool_budget),
+         refused,
+diff --git a/crates/larp-gpu/src/descriptor/host.rs b/crates/larp-gpu/src/descriptor/host.rs
+index 193c1f1..9f42043 100644
+--- a/crates/larp-gpu/src/descriptor/host.rs
++++ b/crates/larp-gpu/src/descriptor/host.rs
+@@ -534,10 +534,11 @@ impl HostHeap {
+         };
+         // A slot never written is undefined: shaders reading one (a slot
+         // the title wrote in a way we do not know, or a table entry no
+-        // used-resource entry names) read a wild address. Every slot starts
+-        // null instead.
++        // used-resource entry names) read a wild address. Every title slot
++        // starts null instead (for sampler heaps, leave the linear fallback
++        // slots in `count..size` intact).
+         let started = std::time::Instant::now();
+-        if let Err(e) = h.fill_null(kind, size) {
++        if let Err(e) = h.fill_null(kind, null_fill_count(sampler, count, size)) {
+             tracing::warn!(error = %e, "host descriptor heap: its slots not made null");
+         }
+         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap: its slots made null");
+@@ -555,14 +556,17 @@ impl HostHeap {
+     /// Makes the first `total` slots null: one null slot in a CPU-side heap,
+     /// doubled by copies to a block, the block copied over the heap.
+     fn fill_null(&self, kind: D3D12_DESCRIPTOR_HEAP_TYPE, total: u32) -> windows::core::Result<()> {
+-        const BLOCK: u32 = 1 << 16;
++        let block_size = null_fill_block_size(total);
++        if block_size == 0 {
++            return Ok(());
++        }
+         let Some(host) = host() else { return Ok(()) };
+         // SAFETY: plain heap creation and copies inside live heaps.
+         unsafe {
+             let block: ID3D12DescriptorHeap =
+                 host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                     Type: kind,
+-                    NumDescriptors: BLOCK,
++                    NumDescriptors: block_size,
+                     ..Default::default()
+                 })?;
+             let start = block.GetCPUDescriptorHandleForHeapStart();
+@@ -575,14 +579,14 @@ impl HostHeap {
+                 null_view(start);
+             }
+             let mut filled = 1;
+-            while filled < BLOCK {
+-                let n = filled.min(BLOCK - filled);
++            while filled < block_size {
++                let n = filled.min(block_size - filled);
+                 host.device.CopyDescriptorsSimple(n, at(filled), start, kind);
+                 filled += n;
+             }
+             let mut done = 0;
+             while done < total {
+-                let n = BLOCK.min(total - done);
++                let n = block_size.min(total - done);
+                 host.device.CopyDescriptorsSimple(n, self.cpu(done), start, kind);
+                 done += n;
+             }
+@@ -597,6 +601,22 @@ impl HostHeap {
+     }
+ }
+ 
++/// Number of initial slots `fill_null` makes null: a view heap's every slot;
++/// a sampler heap's title slots only, as `count..size` already holds the
++/// linear fallback samplers written when the heap is made.
++#[inline]
++fn null_fill_count(sampler: bool, count: u32, size: u32) -> u32 {
++    if sampler { count } else { size }
++}
++
++/// Staging block size for `fill_null`: at most 64K descriptors, and no more
++/// than the slots filled (a 2,048-slot sampler heap gets a 2,048-slot block,
++/// not a 64K one).
++#[inline]
++fn null_fill_block_size(total: u32) -> u32 {
++    total.min(1 << 16)
++}
++
+ /// A plain point sampler at `at`.
+ fn null_sampler(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+     let Some(host) = host() else { return };
+@@ -1533,7 +1553,12 @@ impl HostHeap {
+         if let Some(mirror) = &self.mirror {
+             mirror.set_buffer(index, stride.is_some());
+         }
+-        if was {
++        // A slot the heap pass itself makes on this thread is one it is
++        // looking at now: naming it for the next pass would only make that
++        // pass look at every slot of a whole walk a second time (measured in
++        // larp: 70,149 of 72,800 found the same, 60-180 ms of a
++        // frame). A title write on another thread names its slot as before.
++        if was && !in_heap_pass() {
+             self.changed
+                 .lock()
+                 .unwrap_or_else(|e| e.into_inner())
+@@ -4401,4 +4426,61 @@ mod tests {
+         assert_eq!(s.next, 70);
+         assert_eq!(s.take(1), None);
+     }
++
++    #[test]
++    fn null_fill_bounds_preserve_sampler_fallbacks_and_cap_block() {
++        assert_eq!(null_fill_count(true, 128, 2048), 128);
++        assert_eq!(null_fill_count(true, 0, 2048), 0);
++        assert_eq!(null_fill_count(false, 1024, 131_072), 131_072);
++
++        assert_eq!(null_fill_block_size(0), 0);
++        assert_eq!(null_fill_block_size(128), 128);
++        assert_eq!(null_fill_block_size(2048), 2048);
++        assert_eq!(null_fill_block_size(1_000_000), 1 << 16);
++    }
++}
++
++thread_local! {
++    /// Whether this thread is inside the heap pass's walk of slots
++    /// (`crate::draw`), see [`HostHeap::note_buffer`].
++    static IN_HEAP_PASS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
++}
++
++/// Whether this thread is inside the heap pass's walk of slots.
++fn in_heap_pass() -> bool {
++    IN_HEAP_PASS.with(std::cell::Cell::get)
++}
++
++/// Marks this thread as walking the heap pass's slots until dropped.
++pub(crate) struct HeapPassWalk;
++
++impl HeapPassWalk {
++    pub(crate) fn enter() -> Self {
++        IN_HEAP_PASS.with(|c| c.set(true));
++        Self
++    }
++}
++
++impl Drop for HeapPassWalk {
++    fn drop(&mut self) {
++        IN_HEAP_PASS.with(|c| c.set(false));
++    }
++}
++
++#[cfg(test)]
++mod heap_pass_tests {
++    use super::{HeapPassWalk, in_heap_pass};
++
++    #[test]
++    fn the_heap_pass_walk_marks_its_own_thread_until_it_is_dropped() {
++        assert!(!in_heap_pass());
++        {
++            let _walk = HeapPassWalk::enter();
++            assert!(in_heap_pass());
++            // A title thread writing a slot meanwhile is not in the pass.
++            let other = std::thread::spawn(in_heap_pass).join().unwrap();
++            assert!(!other);
++        }
++        assert!(!in_heap_pass());
++    }
+ }
+diff --git a/crates/larp-gpu/src/dlss.rs b/crates/larp-gpu/src/dlss.rs
+index 701ef84..8a9f0b6 100644
+--- a/crates/larp-gpu/src/dlss.rs
++++ b/crates/larp-gpu/src/dlss.rs
+@@ -420,8 +420,11 @@ const DLSS_MV_LOW_RES: i32 = 1 << 1;
+ const DLSS_MV_JITTERED: i32 = 1 << 2;
+ const DLSS_DEPTH_INVERTED: i32 = 1 << 3;
+ const DLSS_AUTO_EXPOSURE: i32 = 1 << 6;
+-/// `NVSDK_NGX_DLSS_Hint_Render_Preset_K`: the transformer model's default
+-/// for DLAA, Quality and Balanced.
++/// `NVSDK_NGX_DLSS_Hint_Render_Preset_E`: the CNN model, fast on Turing/Ampere GPUs
++/// (RTX 20/30 series) while allowing `LARP_DLSS_PRESET=K` to opt back into Transformer.
++const PRESET_E: u32 = 5;
++/// `NVSDK_NGX_DLSS_Hint_Render_Preset_K`: the transformer model (opt-in via `LARP_DLSS_PRESET=K`).
++#[cfg(test)]
+ const PRESET_K: u32 = 11;
+ 
+ /// `NVSDK_NGX_SUCCEED`.
+@@ -728,23 +731,28 @@ fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
+     None
+ }
+ 
+-/// The preset asked (`LARP_DLSS_PRESET`: a letter or the number), else K.
+-fn preset() -> u32 {
+-    match std::env::var("LARP_DLSS_PRESET") {
+-        Ok(v) => {
++/// Parses a `LARP_DLSS_PRESET` value (letter `A`..=`O` or number), else defaults to CNN preset E.
++fn parse_preset(value: Option<&str>) -> u32 {
++    match value {
++        Some(v) => {
+             let v = v.trim();
+             match v.parse::<u32>() {
+                 Ok(n) => n,
+                 Err(_) => match v.to_ascii_uppercase().as_bytes() {
+                     [c @ b'A'..=b'O'] => u32::from(c - b'A') + 1,
+-                    _ => PRESET_K,
++                    _ => PRESET_E,
+                 },
+             }
+         }
+-        Err(_) => PRESET_K,
++        None => PRESET_E,
+     }
+ }
+ 
++/// The preset asked (`LARP_DLSS_PRESET`: a letter or the number), else E (CNN, Ampere-optimized).
++fn preset() -> u32 {
++    parse_preset(std::env::var("LARP_DLSS_PRESET").ok().as_deref())
++}
++
+ fn preset_name(preset: u32) -> String {
+     match preset {
+         1..=15 => char::from(b'A' + (preset - 1) as u8).to_string(),
+@@ -2165,4 +2173,17 @@ mod tests {
+             }
+         }
+     }
++
++    #[test]
++    fn default_dlss_preset_is_cnn_e_and_env_override_supports_k() {
++        assert_eq!(super::parse_preset(None), super::PRESET_E);
++        assert_eq!(super::preset_name(super::PRESET_E), "E");
++        assert_eq!(super::parse_preset(Some("")), super::PRESET_E);
++        assert_eq!(super::parse_preset(Some("invalid")), super::PRESET_E);
++        assert_eq!(super::parse_preset(Some("E")), super::PRESET_E);
++        assert_eq!(super::parse_preset(Some("K")), super::PRESET_K);
++        assert_eq!(super::parse_preset(Some(" k ")), super::PRESET_K);
++        assert_eq!(super::parse_preset(Some("11")), super::PRESET_K);
++        assert_eq!(super::preset_name(super::PRESET_K), "K");
++    }
+ }
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index 40eabf4..29440d0 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -2345,6 +2345,39 @@ struct Span<T = crate::shadow::Shadow> {
+     max_to: u64,
+ }
+ 
++/// The gate of [`State::heap_buffers`]' pass, once a frame: 0 before the
++/// first pass and `frame + 1` for `frame`, so that lists arriving out of
++/// order (11, 10, 11) never take the gate back and let a frame in again.
++///
++/// The list that wins claims the frame before it takes `WHOLE_PASS`: the
++/// other lists of the frame go on at once, where they stood at the lock
++/// while the pass looked at the views and queued its refreshes on the
++/// winning list. `WHOLE_PASS` still orders passes of different frames that
++/// overlap, and `completed` lets a late earlier frame go by when a newer one
++/// finished while it waited.
++/// (LarpCity PR #5664.)
++struct HeapPass<'a> {
++    completed: &'a AtomicU64,
++    stamp: u64,
++    _lock: std::sync::MutexGuard<'a, ()>,
++}
++
++impl<'a> HeapPass<'a> {
++    fn begin(claimed: &AtomicU64, completed: &'a AtomicU64, lock: &'a std::sync::Mutex<()>, frame: u64) -> Option<Self> {
++        let stamp = frame.saturating_add(1);
++        if claimed.load(Ordering::Acquire) >= stamp || claimed.fetch_max(stamp, Ordering::AcqRel) >= stamp {
++            return None;
++        }
++        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
++        // A newer frame may have claimed and finished while this one waited.
++        (completed.load(Ordering::Relaxed) < stamp).then_some(Self { completed, stamp, _lock: guard })
++    }
++
++    fn finish(self) {
++        self.completed.fetch_max(self.stamp, Ordering::Release);
++    }
++}
++
+ /// Per host view heap: what each slot's buffer view reads, kept from pass to
+ /// pass ([`Picks`]). A heap's entry is dropped with the heap
+ /// ([`forget_heap`]). Without that, entries for destroyed heaps outlive them
+@@ -4657,31 +4690,12 @@ impl State {
+         // frame.
+         // shortcut: what the title writes into such buffers between lists
+         // of one frame is seen a frame late.
+-        // Publish the frame stamp only after all descriptor updates and refresh
+-        // requests are recorded so concurrent list recorders on the same frame
+-        // never skip the pass before refreshes are queued (larp #5504).
+-        struct HeapPass<'a> {
+-            completed: &'a AtomicU64,
+-            stamp: u64,
+-            _lock: std::sync::MutexGuard<'a, ()>,
+-        }
+-        impl<'a> HeapPass<'a> {
+-            fn begin(completed: &'a AtomicU64, lock: &'a std::sync::Mutex<()>, frame: u64) -> Option<Self> {
+-                let stamp = frame.saturating_add(1);
+-                if completed.load(Ordering::Acquire) >= stamp {
+-                    return None;
+-                }
+-                let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+-                (completed.load(Ordering::Relaxed) < stamp).then_some(Self { completed, stamp, _lock: guard })
+-            }
+-            fn finish(self) {
+-                self.completed.store(self.stamp, Ordering::Release);
+-            }
+-        }
+-        static FRAME: AtomicU64 = AtomicU64::new(0);
++        // The frame's other lists do not wait for the pass ([`HeapPass`]).
++        static CLAIMED: AtomicU64 = AtomicU64::new(0);
++        static COMPLETED: AtomicU64 = AtomicU64::new(0);
+         static WHOLE_PASS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+         let frame = crate::frame::current();
+-        let Some(pass) = HeapPass::begin(&FRAME, &WHOLE_PASS, frame) else {
++        let Some(pass) = HeapPass::begin(&CLAIMED, &COMPLETED, &WHOLE_PASS, frame) else {
+             return Some(gpu);
+         };
+         let started = std::time::Instant::now();
+@@ -4779,7 +4793,10 @@ impl State {
+             let swept = (n >= named)
+                 .then(|| (host.buffer_changed(index), crate::descriptor::stage::seq(), crate::descriptor::ended_count()));
+             let handle = heap.handle(index);
+-            let view = handle.and_then(|handle| host.mirror(index, handle, true));
++            let view = {
++                let _walk = crate::descriptor::host::HeapPassWalk::enter();
++                handle.and_then(|handle| host.mirror(index, handle, true))
++            };
+             let now = match (&view, handle) {
+                 (Some(view), Some(handle)) => {
+                     // Every 64 views while the device lives (a cheap query).
+@@ -9276,9 +9293,115 @@ mod tests {
+ 
+ #[cfg(test)]
+ mod picks_tests {
+-    use std::sync::Arc;
++    use std::sync::atomic::{AtomicU64, Ordering};
++    use std::sync::{Arc, Mutex};
++
++    use super::{HeapPass, Picked, Picks};
+ 
+-    use super::{Picked, Picks};
++    // LarpCity PR #5664: the heap pass's gate.
++    #[test]
++    fn a_burst_of_one_frames_lists_lets_one_in_and_holds_none_at_the_lock() {
++        use std::sync::Barrier;
++        use std::sync::atomic::AtomicUsize;
++
++        const THREADS: usize = 8;
++        let claimed = Arc::new(AtomicU64::new(0));
++        let completed = Arc::new(AtomicU64::new(0));
++        let lock = Arc::new(Mutex::new(()));
++        let start = Arc::new(Barrier::new(THREADS));
++        let winners = Arc::new(AtomicUsize::new(0));
++        let skipped = Arc::new(AtomicUsize::new(0));
++        let threads: Vec<_> = (0..THREADS)
++            .map(|_| {
++                let (claimed, completed, lock) = (claimed.clone(), completed.clone(), lock.clone());
++                let (start, winners, skipped) = (start.clone(), winners.clone(), skipped.clone());
++                std::thread::spawn(move || {
++                    start.wait();
++                    let Some(pass) = HeapPass::begin(&claimed, &completed, &lock, 42) else {
++                        skipped.fetch_add(1, Ordering::Release);
++                        return;
++                    };
++                    winners.fetch_add(1, Ordering::Relaxed);
++                    // The lock is held until every other list of the frame
++                    // has gone on: one standing at it never would.
++                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
++                    while skipped.load(Ordering::Acquire) < THREADS - 1 {
++                        assert!(std::time::Instant::now() < deadline, "a list of the frame stood at the pass's lock");
++                        std::thread::yield_now();
++                    }
++                    assert_eq!(claimed.load(Ordering::Acquire), 43);
++                    assert_eq!(completed.load(Ordering::Acquire), 0);
++                    pass.finish();
++                })
++            })
++            .collect();
++        for thread in threads {
++            thread.join().unwrap();
++        }
++        assert_eq!(winners.load(Ordering::Relaxed), 1);
++        assert_eq!(skipped.load(Ordering::Relaxed), THREADS - 1);
++        assert_eq!(claimed.load(Ordering::Acquire), 43);
++        assert_eq!(completed.load(Ordering::Acquire), 43);
++    }
++
++    #[test]
++    fn passes_of_two_frames_take_turns_and_a_late_earlier_one_goes_by() {
++        use std::sync::atomic::AtomicBool;
++
++        let claimed = Arc::new(AtomicU64::new(0));
++        let completed = Arc::new(AtomicU64::new(0));
++        let lock = Arc::new(Mutex::new(()));
++        let pass10 = HeapPass::begin(&claimed, &completed, &lock, 10).unwrap();
++        assert_eq!(claimed.load(Ordering::Acquire), 11);
++        assert_eq!(completed.load(Ordering::Acquire), 0);
++
++        // The next frame's first list claims frame 11 and waits for frame 10's pass.
++        let entered = Arc::new(AtomicBool::new(false));
++        let next = {
++            let (claimed, completed, lock, entered) = (claimed.clone(), completed.clone(), lock.clone(), entered.clone());
++            std::thread::spawn(move || {
++                let pass11 = HeapPass::begin(&claimed, &completed, &lock, 11).unwrap();
++                assert_eq!(completed.load(Ordering::Acquire), 11);
++                entered.store(true, Ordering::Release);
++                pass11.finish();
++            })
++        };
++        while claimed.load(Ordering::Acquire) < 12 {
++            std::thread::yield_now();
++        }
++        // Meanwhile the other lists of both frames go on at once.
++        assert!(HeapPass::begin(&claimed, &completed, &lock, 10).is_none());
++        assert!(HeapPass::begin(&claimed, &completed, &lock, 11).is_none());
++        assert!(!entered.load(Ordering::Acquire));
++        pass10.finish();
++        next.join().unwrap();
++        assert!(entered.load(Ordering::Acquire));
++        assert_eq!(completed.load(Ordering::Acquire), 12);
++
++        // An earlier frame that reaches the lock after a newer one finished
++        // is passed over, and `completed` does not go back.
++        let (claimed, completed, lock) = (AtomicU64::new(10), AtomicU64::new(12), Mutex::new(()));
++        assert!(HeapPass::begin(&claimed, &completed, &lock, 10).is_none());
++        assert_eq!(completed.load(Ordering::Acquire), 12);
++    }
++
++    #[test]
++    fn frames_out_of_order_or_twice_are_not_let_in_again() {
++        let (claimed, completed, lock) = (AtomicU64::new(0), AtomicU64::new(0), Mutex::new(()));
++        let run = |frame: u64| HeapPass::begin(&claimed, &completed, &lock, frame).map(HeapPass::finish).is_some();
++        let admitted: Vec<bool> = [0u64, 0, 11, 10, 11, 12].into_iter().map(run).collect();
++        assert_eq!(admitted, [true, false, true, false, false, true]);
++        assert_eq!(claimed.load(Ordering::Relaxed), 13);
++        assert_eq!(completed.load(Ordering::Relaxed), 13);
++
++        // The last two frame numbers share a stamp: it is let in once.
++        assert!(run(u64::MAX - 2));
++        assert!(run(u64::MAX - 1));
++        assert_eq!(claimed.load(Ordering::Acquire), u64::MAX);
++        assert_eq!(completed.load(Ordering::Acquire), u64::MAX);
++        assert!(!run(u64::MAX));
++        assert!(!run(0));
++    }
+ 
+     fn snap_sorted(picks: &mut Picks<u32>) -> Vec<(u32, u64, u64)> {
+         let mut out: Vec<(u32, u64, u64)> =
+diff --git a/crates/larp-gpu/src/heapfeed.rs b/crates/larp-gpu/src/heapfeed.rs
+index 7f33e57..edbcbdc 100644
+--- a/crates/larp-gpu/src/heapfeed.rs
++++ b/crates/larp-gpu/src/heapfeed.rs
+@@ -449,6 +449,28 @@ fn coalesce_spans_into<W: SmallEntry>(
+     max_span: u64,
+     max_total_gap: u64,
+     out: &mut Vec<CoalescedBlock>,
++) {
++    coalesce_spans_into_with(
++        writes,
++        heap_start,
++        cards_own,
++        max_gap,
++        max_span,
++        max_total_gap,
++        |_, _| false,
++        out,
++    );
++}
++
++fn coalesce_spans_into_with<W: SmallEntry>(
++    writes: &mut [W],
++    heap_start: usize,
++    cards_own: &[(usize, usize)],
++    max_gap: u64,
++    max_span: u64,
++    max_total_gap: u64,
++    gap_blocked: impl Fn(u64, u64) -> bool,
++    out: &mut Vec<CoalescedBlock>,
+ ) {
+     out.clear();
+     if writes.is_empty() {
+@@ -486,7 +508,7 @@ fn coalesce_spans_into<W: SmallEntry>(
+                 {
+                     let gap_from = heap_start.saturating_add(last.end as usize);
+                     let gap_to = heap_start.saturating_add(w_at as usize);
+-                    if !intersects_sorted(gap_from, gap_to, cards_own) {
++                    if !intersects_sorted(gap_from, gap_to, cards_own) && !gap_blocked(last.end, w_at) {
+                         bridged_gap_total += gap;
+                         last.end = w_end;
+                         last.count += 1;
+@@ -918,13 +940,15 @@ impl Feed {
+         let max_gap = if self.cards_own.is_empty() || check_active { 0 } else { coalesce_gap() };
+         let mut writes = std::mem::take(&mut self.pending_small);
+         let mut blocks = std::mem::take(&mut self.coalesced_blocks);
+-        coalesce_spans_into(
++        let direct_on = self.direct != 0;
++        coalesce_spans_into_with(
+             &mut writes,
+             heap_start,
+             &self.cards_own,
+             max_gap,
+             MAX_SPAN_BYTES,
+             MAX_BRIDGED_GAP_BYTES,
++            |gap_lo, gap_hi| direct_on && direct::has_pending_direct(gap_lo as usize, gap_hi as usize),
+             &mut blocks,
+         );
+         for block in &blocks {
+@@ -1020,14 +1044,14 @@ impl Feed {
+                 false
+             }
+         });
++        if self.direct != 0 {
++            direct::queued(at as usize, (at + len) as usize);
++        }
+         if merged {
+             return;
+         }
+         let was_empty = self.queued.is_empty();
+         self.queued.push(Queued { seq, buffer, offset, arena, data: data as usize, at, len, pieces: 1, room });
+-        if self.direct != 0 {
+-            direct::queued(at as usize, (at + len) as usize);
+-        }
+         if was_empty {
+             QUEUED.store(true, Ordering::Release);
+         }
+@@ -1062,6 +1086,12 @@ impl Feed {
+                 scratch_off: scratch_off as u32,
+                 len: byte_len as u32,
+             });
++            // Mark stripes pending immediately so `put_direct` sees buffered
++            // older writes in O(1) via `direct::may` without scanning
++            // `pending_small` or flushing prematurely.
++            if self.direct != 0 {
++                direct::queued(at as usize, (at + byte_len as u64) as usize);
++            }
+             if self.pending_small.len() == 1 {
+                 QUEUED.store(true, Ordering::Release);
+             }
+@@ -1071,7 +1101,7 @@ impl Feed {
+         // write overlaps or lies within a bridgeable gap of buffered writes.
+         let rel_from = (from - start) as u64;
+         let rel_to = (to - start) as u64;
+-        let pad = if self.cards_own.is_empty() { 0 } else { COALESCE_GAP };
++        let pad = if self.cards_own.is_empty() { 0 } else { coalesce_gap() };
+         if !self.pending_small.is_empty()
+             && pending_conflicts(
+                 &self.pending_small,
+@@ -1128,17 +1158,17 @@ impl Feed {
+         start: usize,
+         from: usize,
+         to: usize,
+-        made: &mut Option<Made>,
+         later: &mut Vec<(usize, *mut u8, usize)>,
+-    ) -> Result<bool, Want> {
++    ) -> bool {
+         if self.direct == 0 {
+-            return Ok(false);
++            return false;
+         }
+-        // Buffered small writes hold older bytes: queue them first (marked
+-        // pending, so `may` below holds the stripe if they overlap).
+-        self.flush_pending(made)?;
++        // Every buffered `SmallWrite` already marks its stripes `COPY = PENDING`
++        // in `Feed::queue`, so `direct::may` rejects any overlapping stripe in
++        // O(1) without scanning `pending_small` or forcing a premature flush;
++        // and `flush_pending` never bridges across stripes stamped `direct > cut`.
+         if !direct::may(from - start, to - start) {
+-            return Ok(false);
++            return false;
+         }
+         let dst = (self.direct + (from - start)) as *mut u8;
+         direct::wrote(from - start, to - start);
+@@ -1151,10 +1181,10 @@ impl Feed {
+             // SAFETY: `dst` maps `to - from` bytes of the card buffer (the
+             // heap's range lies in it), apart from the model.
+             unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), dst, to - from) };
+-            return Ok(true);
++            return true;
+         }
+         later.push((from, dst, to - from));
+-        Ok(true)
++        true
+     }
+ }
+ 
+@@ -2180,14 +2210,7 @@ pub fn written(address: usize, len: usize, event: Event) {
+             let pieces = outside(from, to, &feed.cards_own);
+             let mut kept = 0;
+             for (a, b) in pieces {
+-                let direct = match feed.put_direct(start, a, b, &mut made, &mut in_place) {
+-                    Ok(direct) => direct,
+-                    Err(want) => {
+-                        wanted = Some((want, a));
+-                        break;
+-                    }
+-                };
+-                if !direct {
++                if !feed.put_direct(start, a, b, &mut in_place) {
+                     match feed.queue(start, a, b, &mut made) {
+                         Ok(()) => {}
+                         Err(want) => {
+diff --git a/crates/larp-gpu/src/heapfeed/direct.rs b/crates/larp-gpu/src/heapfeed/direct.rs
+index cffde04..eb79466 100644
+--- a/crates/larp-gpu/src/heapfeed/direct.rs
++++ b/crates/larp-gpu/src/heapfeed/direct.rs
+@@ -56,20 +56,27 @@ use std::sync::OnceLock;
+ use std::sync::atomic::{AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
+ 
+ /// Bytes of a stripe: the heap's title range is cut into stripes of this
+-/// size from address 0.
+-const SPAN: usize = 64 << 10;
++/// size from address 0. 1 KiB cuts false `CopyPending` cascades ~3x vs 4 KiB
++/// while keeping the stripe table (~2.8 MB) comfortably inside L3 cache.
++pub(super) const SPAN: usize = 1 << 10;
++
++/// Whether an explicit switch value disables a default-on feature (`0`, `off`, `false`).
++fn disabled_value(v: &str) -> bool {
++    let v = v.trim();
++    v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false")
++}
++
++fn wanted_from(value: Option<&str>) -> bool {
++    !value.is_some_and(disabled_value)
++}
+ 
+-/// `LARP_HEAP_DIRECT=1` (opt-in, default off): whether the fed heap is requested
+-/// in CPU-mapped card memory (`D3D12_HEAP_TYPE_GPU_UPLOAD`). Hosts without GPU
+-/// upload heaps fall back to the copy queue regardless. Read once.
++/// `LARP_HEAP_DIRECT` (default on in this ReBAR-targeted build; set `0`/`off`/`false`
++/// to disable): whether the fed heap is requested in CPU-mapped card memory
++/// (`D3D12_HEAP_TYPE_GPU_UPLOAD`). Hosts without GPU upload heaps (`mapped_heap_allowed`)
++/// automatically fall back to the copy queue regardless. Read once.
+ pub(crate) fn wanted() -> bool {
+     static ON: OnceLock<bool> = OnceLock::new();
+-    *ON.get_or_init(|| {
+-        std::env::var("LARP_HEAP_DIRECT").is_ok_and(|v| {
+-            let v = v.trim();
+-            v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
+-        })
+-    })
++    *ON.get_or_init(|| wanted_from(std::env::var("LARP_HEAP_DIRECT").ok().as_deref()))
+ }
+ 
+ /// Whether the fed heap may be made in CPU-mapped card memory: requires
+@@ -147,6 +154,21 @@ impl Marks {
+         }
+     }
+ 
++    /// Whether any stripe overlapping `[from, to)` received a write in place
++    /// after `cut` (not yet submitted), so a coalesced copy must not bridge a
++    /// gap across it.
++    fn has_pending_direct(&self, from: usize, to: usize, cut: u64) -> bool {
++        if from >= to {
++            return false;
++        }
++        for s in stripes_of(from, to) {
++            if self.direct.get(s).is_none_or(|d| d.load(Relaxed) > cut) {
++                return true;
++            }
++        }
++        false
++    }
++
+     /// `[from, to)` queued for a copy: pending until a cut takes it.
+     fn queued(&self, from: usize, to: usize) {
+         for s in stripes_of(from, to) {
+@@ -257,6 +279,13 @@ pub(super) fn wrote(from: usize, to: usize) {
+     }
+ }
+ 
++/// Whether any stripe in heap-relative `[from, to)` has an unsubmitted direct
++/// write since the last cut. Under the feed's lock.
++pub(super) fn has_pending_direct(from: usize, to: usize) -> bool {
++    let Some(m) = MARKS.get() else { return false };
++    m.has_pending_direct(from, to, CUT.load(Relaxed))
++}
++
+ /// Heap offsets `[from, to)` were queued for a copy. Under the feed's lock.
+ pub(super) fn queued(from: usize, to: usize) {
+     if let Some(m) = MARKS.get() {
+@@ -529,4 +558,26 @@ mod tests {
+         super::executed(super::CUT.load(Relaxed));
+         assert!(!super::post_cut());
+     }
++
++    #[test]
++    fn has_pending_direct_tracks_unsubmitted_writes_only() {
++        let m = Marks::new(4 * SPAN);
++        assert!(!m.has_pending_direct(0, 4 * SPAN, 5));
++        m.wrote(SPAN + 16, SPAN + 64, 5);
++        assert!(!m.has_pending_direct(0, SPAN, 5));
++        assert!(m.has_pending_direct(SPAN, 2 * SPAN, 5));
++        assert!(m.has_pending_direct(0, 3 * SPAN, 5));
++        assert!(!m.has_pending_direct(2 * SPAN, 4 * SPAN, 5));
++        assert!(!m.has_pending_direct(0, 4 * SPAN, 6));
++    }
++
++    #[test]
++    fn heap_direct_defaults_on_and_respects_opt_out() {
++        assert!(super::wanted_from(None));
++        assert!(super::wanted_from(Some("1")));
++        assert!(super::wanted_from(Some("on")));
++        assert!(!super::wanted_from(Some("0")));
++        assert!(!super::wanted_from(Some(" off ")));
++        assert!(!super::wanted_from(Some("FALSE")));
++    }
+ }
+diff --git a/crates/larp-gpu/src/heaps.rs b/crates/larp-gpu/src/heaps.rs
+index 2d8d0c9..137c950 100644
+--- a/crates/larp-gpu/src/heaps.rs
++++ b/crates/larp-gpu/src/heaps.rs
+@@ -96,10 +96,25 @@ pub(crate) enum Kind {
+     /// of [`FIXED_TILE_HEAP`] apart from the buffers a frame makes (LarpCity
+     /// #5692). Chosen by [`tiles`] only; callers ask for [`Kind::Card`].
+     CardTilesFixed = 4,
++    /// The card's memory for [`Tiles`] of the streamed geometry's reserved
++    /// buffers (`crate::pieces` chunks), in heaps of [`TILE_HEAP`] apart
++    /// from the buffers a frame makes and lets go. In the card's heaps with
++    /// them, a 6 GB card's chunks given back sat among frame buffers that
++    /// kept every heap in use: 500-700 MB free in the layer's heaps with the
++    /// card past its budget. Chunks of one size in heaps of their own fill
++    /// the fullest first and empty the rest (LarpCity #5692, `9f0a1e6f`).
++    /// Chosen by [`tiles`] only; callers ask for [`Kind::Card`].
++    CardTiles = 5,
+ }
+ 
+ /// How many [`Kind`]s there are.
+-const KINDS: usize = 5;
++const KINDS: usize = 6;
++
++/// A heap's size for [`Kind::CardTiles`]: sixteen of the geometry's 1 MiB
++/// chunks. Chunks are let go in no order a heap can follow and none moves,
++/// so a heap goes back only once its last chunk does; at 64 MiB a 6 GB card
++/// held 17 such heaps with 360-540 MB of them free.
++const TILE_HEAP: u64 = 16 << 20;
+ 
+ /// A heap's size on a card with under [`SMALL_CARD`] of its own memory. A
+ /// heap goes back only when every piece of it is free, and the buffers a
+@@ -133,6 +148,7 @@ fn heap_size() -> u64 {
+ fn heap_size_of(kind: Kind) -> u64 {
+     match kind {
+         Kind::CardTilesFixed => FIXED_TILE_HEAP,
++        Kind::CardTiles => TILE_HEAP,
+         _ => heap_size(),
+     }
+ }
+@@ -145,7 +161,7 @@ impl Kind {
+ 
+     /// Whether its heaps are in the card's own memory.
+     fn on_card(self) -> bool {
+-        matches!(self, Kind::Card | Kind::CardTilesFixed)
++        matches!(self, Kind::Card | Kind::CardTilesFixed | Kind::CardTiles)
+     }
+ }
+ 
+@@ -392,7 +408,7 @@ fn grow(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
+     let desc = D3D12_HEAP_DESC {
+         SizeInBytes: size,
+         Properties: match kind {
+-            Kind::Card | Kind::CardTilesFixed => {
++            Kind::Card | Kind::CardTilesFixed | Kind::CardTiles => {
+                 D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }
+             }
+             Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
+@@ -579,7 +595,7 @@ mod tests {
+         assert!(Kind::CardTilesFixed.on_card() && Kind::Card.on_card());
+         assert!(!Kind::Upload.on_card() && !Kind::ReadBack.on_card() && !Kind::Shared.on_card());
+         assert!(matches!(Kind::CardTilesFixed.place(), crate::hostmem::Place::Card));
+-        assert_eq!(Kind::CardTilesFixed as usize, KINDS - 1);
++        assert_eq!(Kind::CardTiles as usize, KINDS - 1);
+         assert_eq!(heap_size_of(Kind::CardTilesFixed), FIXED_TILE_HEAP);
+         assert_eq!(heap_size_of(Kind::Card), heap_size());
+         // (LarpCity PR #5691: HEAP on a large card, SMALL_CARD_HEAP under 10 GiB.)
+@@ -592,7 +608,12 @@ mod tests {
+         assert_eq!(fixed_kind(Kind::Card, crate::hostmem::Pool::RayTracing, 64 << 10), Kind::CardTilesFixed);
+         // Geometry's chunks keep the card's buffer heaps (they are not fixed upstream either),
+         // and so does anything larger than a fixed heap.
+-        assert_eq!(fixed_kind(Kind::Card, crate::hostmem::Pool::Geometry, 4 << 20), Kind::Card);
++        // Geometry's chunks get heaps of their own of 16 MiB (LarpCity #5692).
++        assert_eq!(fixed_kind(Kind::Card, crate::hostmem::Pool::Geometry, 1 << 20), Kind::CardTiles);
++        assert_eq!(fixed_kind(Kind::Card, crate::hostmem::Pool::Geometry, 16 << 20), Kind::CardTiles);
++        assert_eq!(fixed_kind(Kind::Card, crate::hostmem::Pool::Geometry, 32 << 20), Kind::Card);
++        assert_eq!(heap_size_of(Kind::CardTiles), TILE_HEAP);
++        assert!(Kind::CardTiles.on_card() && matches!(Kind::CardTiles.place(), crate::hostmem::Place::Card));
+         assert_eq!(fixed_kind(Kind::Card, crate::hostmem::Pool::RayTracing, 8 << 20), Kind::Card);
+         assert_eq!(fixed_kind(Kind::Upload, crate::hostmem::Pool::RayTracing, 1 << 20), Kind::Upload);
+     }
+@@ -774,6 +795,57 @@ impl Tiles {
+     pub(crate) fn at(&self) -> u64 {
+         self.at
+     }
++
++    /// The number of its heap among its kind's.
++    pub(crate) fn number(&self) -> usize {
++        self.number
++    }
++}
++
++/// The geometry's chunk heaps ([`Kind::CardTiles`]): each one's number,
++/// free bytes and size, for the chunk moves (`crate::sparse` `moves`).
++pub(crate) fn tile_heaps() -> Vec<(usize, u64, u64)> {
++    pools()[Kind::CardTiles as usize]
++        .heaps
++        .iter()
++        .enumerate()
++        .filter_map(|(i, h)| h.as_ref().map(|h| (i, h.free_bytes, h.size)))
++        .collect()
++}
++
++/// A piece of `len` bytes for a moved chunk of `pool`, in the fullest chunk
++/// heap ([`Kind::CardTiles`]) with less than `than_free` free that has room;
++/// `None` where none has. Never a new heap: a move is to empty heaps, not
++/// to make them.
++pub(crate) fn tiles_fuller(pool: crate::hostmem::Pool, len: u64, than_free: u64) -> Option<Tiles> {
++    if len == 0 || !len.is_multiple_of(STEP) {
++        return None;
++    }
++    let kind = Kind::CardTiles;
++    let (heap, number, at) = {
++        let mut pools = pools();
++        let p = &mut pools[kind as usize];
++        let (_, i, at, n) = p
++            .heaps
++            .iter()
++            .enumerate()
++            .filter_map(|(i, h)| {
++                let h = h.as_ref().filter(|h| h.free_bytes < than_free)?;
++                let (&at, &n) = h.free.iter().find(|&(_, &n)| n >= len)?;
++                Some((h.free_bytes, i, at, n))
++            })
++            .min_by_key(|&(free, ..)| free)?;
++        let h = p.heaps[i].as_mut()?;
++        h.free.remove(&at);
++        if n > len {
++            h.free.insert(at + len, n - len);
++        }
++        h.free_bytes -= len;
++        h.empty_since = None;
++        (h.heap.clone(), i, at)
++    };
++    crate::hostmem::piece(pool, kind.place(), len);
++    Some(Tiles { heap, number, at, len, kind, pool })
+ }
+ 
+ impl Drop for Tiles {
+@@ -805,6 +877,7 @@ fn fixed_kind(kind: Kind, pool: crate::hostmem::Pool, len: u64) -> Kind {
+         Kind::Card if matches!(pool, crate::hostmem::Pool::RayTracing) && len <= FIXED_TILE_HEAP => {
+             Kind::CardTilesFixed
+         }
++        Kind::Card if matches!(pool, crate::hostmem::Pool::Geometry) && len <= TILE_HEAP => Kind::CardTiles,
+         kind => kind,
+     }
+ }
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 321a527..3971db5 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -4764,7 +4764,7 @@ fn flagged_pieces(flags: &[(usize, u32, bool)]) -> std::collections::HashSet<(us
+ /// descriptor slots, upload
+ /// memory and scratch chunks are held until then, and a frame's lists held
+ /// all at once ran the slots out before.
+-const LATE_MOST: usize = 256;
++const LATE_MOST: usize = 512;
+ 
+ /// Per host copy, the ranges a submission's shaders may write, as declared
+ /// (address, end).
+@@ -6659,6 +6659,7 @@ fn boost_mmcss_games() -> MmcssGuard {
+ /// process ends it.
+ fn lander() {
+     frame_thread();
++    disable_thread_power_throttling();
+     let _mmcss = boost_mmcss_games();
+     loop {
+         let landed = {
+@@ -6771,6 +6772,7 @@ struct RelayFetch {
+ /// [`late_helper`].
+ fn relay_worker() {
+     frame_thread();
++    disable_thread_power_throttling();
+     let _mmcss = boost_mmcss_games();
+     let Some(host) = host() else {
+         return;
+@@ -10413,6 +10415,39 @@ impl Host {
+     /// their own is signalled behind them there, for the copy queue
+     /// ([`Host::copies_behind_tiles`]). The queues' own fences are left to
+     /// the submissions.
++    /// Chunks of the pieces' buffers moved out of the emptiest chunk heaps
++    /// (`crate::sparse` `moves`, LarpCity PR #5692), for submission
++    /// `number`: their copies on a small list, sent with the mappings on
++    /// the graphics queue behind every copy-queue write and compute flight
++    /// sent so far (as an unmapping, [`Host::tiles_send`]); the copy queue
++    /// then goes behind the mappings' fence. The pieces they left go back
++    /// once the submission has finished.
++    fn tiles_move(&self, number: u64) {
++        let Some(moves) = crate::sparse::moves() else { return };
++        let _zone = larp_tracy::zone!("sparse: chunks moved");
++        let Some((lease, list)) = self.small_list() else {
++            fail(format_args!("no host list for the moved chunks' copies"));
++        };
++        crate::cardzones::layer(&list, true, "layer: geometry chunks moved");
++        // SAFETY: the list is open (its last submission finished); the
++        // buffers are live (the moves hold them).
++        unsafe { moves.record(&list) };
++        crate::cardzones::layer_close(&list);
++        // SAFETY: an open list of ours.
++        if let Err(e) = unsafe { list.Close() } {
++            fail(format_args!("the moved chunks' copies could not be closed ({e})"));
++        }
++        let Ok(sent) = list.cast::<ID3D12CommandList>() else {
++            fail(format_args!("the moved chunks' list is no command list"));
++        };
++        self.tiles_send(true, |queue| moves.send(queue, &sent));
++        self.geometry_tiles_sent();
++        keep_small(number, (lease, list), Vec::new());
++        self.card_sent(crate::queues::GRAPHICS);
++        // Until this submission has finished (it is counted started).
++        retire(moves.old);
++    }
++
+     pub(crate) fn geometry_tiles_sent(&self) {
+         let value = self.tiles_sent.load(Ordering::Relaxed) + 1;
+         // SAFETY: our queue and a fence of ours.
+@@ -11265,6 +11300,9 @@ impl Host {
+         // Tile mappings of the alias pool's reserved copies (`crate::poolheap`),
+         // likewise ahead of the lists (larpcity/larp#5693).
+         crate::poolheap::send(self);
++        // Chunks of the pieces' buffers moved into fuller heaps, so the
++        // emptiest go back (`crate::sparse` `moves`): ahead of the lists too.
++        self.tiles_move(this_submission);
+         crate::submitzones::to(crate::submitzones::Place::CardBefore);
+         let back = declared_writes(runs);
+         let card = self.card_before(&back, flown, tail.as_ref(), prelude_sends.as_mut());
+diff --git a/crates/larp-gpu/src/overlay/zh.rs b/crates/larp-gpu/src/overlay/zh.rs
+index 4984004..9d0f9cc 100644
+--- a/crates/larp-gpu/src/overlay/zh.rs
++++ b/crates/larp-gpu/src/overlay/zh.rs
+@@ -7,6 +7,34 @@ pub(crate) fn tr(text: &str) -> Option<&'static str> {
+     Some(match text {
+         // ---- 拼出来的行：默认(值)、游戏(值)、当前：值 ----
+         "title" => "游戏默认",
++        "Render" => "渲染",
++        "1% low" => "1% 低帧",
++        "0.1% low" => "0.1% 低帧",
++        "longest" => "最长帧",
++        "busiest thread" => "最忙线程",
++        "RAM" => "内存",
++        "VRAM" => "显存",
++        "DXGI budget" => "显存预算",
++        "shared" => "共享显存",
++        "pipelines" => "渲染管线",
++        "compiling" => "编译中",
++        "Compiling pipelines" => "正在编译渲染管线",
++        "streamed textures" => "流送纹理",
++        "named by no pool" => "未入池",
++        "texture objects" => "纹理对象",
++        "title memory copies" => "游戏内存副本",
++        "geometry pieces" => "几何片段",
++        "the smaller ones" => "较小项",
++        "heaps' free space" => "堆空闲空间",
++        "alias pool, shared" => "别名池（共享）",
++        "ray tracing" => "光线追踪",
++        "fed graphics heap" => "图形堆",
++        "bind scratch, tables" => "绑定暂存与描述表",
++        "sharpening" => "锐化",
++        "upload, staging" => "上传与暂存",
++        "read-backs" => "回读",
++        "diagnostics" => "诊断",
++        "frame warp" => "帧扭曲",
+         "environment" => "环境固定",
+         "borderless fullscreen" => "无边框全屏",
+         "Takes effect at once." => "立即生效。",
+diff --git a/crates/larp-gpu/src/pieces.rs b/crates/larp-gpu/src/pieces.rs
+index ef08b56..7ce6ac0 100644
+--- a/crates/larp-gpu/src/pieces.rs
++++ b/crates/larp-gpu/src/pieces.rs
+@@ -132,8 +132,14 @@ const OWN: u64 = LARGE / 2;
+ /// that the pieces made and released each frame map and unmap few of them
+ /// (a mapping is an operation on the graphics queue, which the copy queue
+ /// then waits for: `Host::copies_behind_tiles`), small against what a
+-/// buffer holds.
+-const CHUNK: u64 = 4 << 20;
++/// buffer holds. 1 MiB: at 4 MiB a 6 GB card's run had 764 MB of chunks
++/// mapped for 417-517 MB of pieces, a chunk staying for the last small
++/// piece in it; the mappings are made and undone behind an idle time
++/// (`crate::sparse`), so the churn stays small. (LarpCity PR #5692.)
++const CHUNK: u64 = 1 << 20;
++/// Free runs of a large buffer looked at for room in chunks that already
++/// have memory ([`State::held_fit`]) before the first fit is taken.
++const FIT_LOOK: usize = 128;
+ /// Upload memory is cut from buffers of this size; a request over
+ /// [`OWN_UPLOAD`] gets a buffer of its own.
+ const UPLOAD: u64 = 32 << 20;
+@@ -248,8 +254,8 @@ struct Buffer {
+     resource: ID3D12Resource,
+     /// The slots it takes.
+     slots: u32,
+-    /// A large buffer's free units: first unit → units, apart.
+-    free: Option<BTreeMap<u32, u32>>,
++    /// A large buffer's free units.
++    free: Option<Free>,
+     /// A large buffer that is a reserved one: its memory follows its
+     /// pieces' spans.
+     sparse: Option<Arc<crate::sparse::Sparse>>,
+@@ -304,6 +310,87 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
+     STATE.lock().unwrap_or_else(|e| e.into_inner())
+ }
+ 
++/// `THREAD_PRIORITY_ABOVE_NORMAL`, `THREAD_PRIORITY_HIGHEST` and
++/// `THREAD_PRIORITY_ERROR_RETURN`.
++const ABOVE_NORMAL: i32 = 1;
++const HIGHEST: i32 = 2;
++const NO_PRIORITY: i32 = 0x7fff_ffff;
++
++/// What a thread at `priority` is raised to while it holds the pieces'
++/// state, if it is raised: one under the threads that make the frame goes
++/// above them.
++fn raised_from(priority: i32) -> Option<i32> {
++    (priority != NO_PRIORITY && priority < ABOVE_NORMAL).then_some(HIGHEST)
++}
++
++/// The calling thread raised while it holds the pieces' state
++/// ([`raised_from`]), and put back where it was when this is dropped.
++///
++/// Every submission takes the state for the copies that wait ([`take`]),
++/// on the title's submit thread, which is time critical. The title makes
++/// and ends its buffers on threads under normal priority, which on the
++/// console have processors of their own; on a host with no idle processor
++/// such a thread is taken off its processor with the state held and stays
++/// off while the frame's threads have work, and the submission stands
++/// behind it. Windows gives a lock's holder nothing of its waiter's
++/// priority. Sampled on a 6C/12T host driving through the city: the submit
++/// thread at this lock in 76 of 1494 samples, nine times in two samples
++/// running (118 ms), its holder the title's thread below normal in 50 of
++/// the 52 where the holder was sampled.
++struct Raised(Option<i32>);
++
++impl Raised {
++    fn now() -> Raised {
++        use windows::Win32::System::Threading::{GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY};
++        // SAFETY: the calling thread's pseudo-handle.
++        unsafe {
++            let was = GetThreadPriority(GetCurrentThread());
++            match raised_from(was) {
++                Some(to) if SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY(to)).is_ok() => Raised(Some(was)),
++                _ => Raised(None),
++            }
++        }
++    }
++}
++
++impl Drop for Raised {
++    fn drop(&mut self) {
++        if let Some(was) = self.0 {
++            use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY};
++            // SAFETY: the calling thread's pseudo-handle.
++            let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY(was)) };
++        }
++    }
++}
++
++/// The pieces' state held by a thread of the title's ([`held`]): the state
++/// is let go first, then the thread goes back to its priority.
++struct Held {
++    state: std::sync::MutexGuard<'static, Option<State>>,
++    _raised: Raised,
++}
++
++impl std::ops::Deref for Held {
++    type Target = Option<State>;
++
++    fn deref(&self) -> &Option<State> {
++        &self.state
++    }
++}
++
++impl std::ops::DerefMut for Held {
++    fn deref_mut(&mut self) -> &mut Option<State> {
++        &mut self.state
++    }
++}
++
++/// The pieces' state for a thread that makes, fills, ends or releases a
++/// piece, raised while it holds it ([`Raised`]).
++fn held() -> Held {
++    let raised = Raised::now();
++    Held { state: state(), _raised: raised }
++}
++
+ /// The host copy object of each slot (an own buffer's in each of its
+ /// slots), read at every bind without the state's lock.
+ static SHADOWS: RwLock<Vec<Option<Arc<Shadow>>>> = RwLock::new(Vec::new());
+@@ -343,7 +430,7 @@ impl State {
+             match rest {
+                 Rest::Units(slot, first, n, span) => {
+                     if let Some(free) = self.buffers.get_mut(&slot).and_then(|b| b.free.as_mut()) {
+-                        give(free, first, n);
++                        free.give(first, n);
+                     }
+                     drop(span);
+                 }
+@@ -435,7 +522,7 @@ impl State {
+             }
+             crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
+         }
+-        let free = large.then(|| BTreeMap::from([(0, UNITS)]));
++        let free = large.then(|| Free::whole(UNITS));
+         self.buffers.insert(slot, Buffer { resource, slots, free, sparse });
+         if large {
+             self.large_made += 1;
+@@ -457,12 +544,14 @@ impl State {
+             return Some((slot, 0, None));
+         }
+         let n = (len / UNIT) as u32;
+-        let mut found = None;
+-        for (&slot, b) in &mut self.buffers {
+-            let Some(free) = b.free.as_mut() else { continue };
+-            if let Some(first) = take_units(free, n) {
+-                found = Some((slot, first));
+-                break;
++        let mut found = self.held_fit(n);
++        if found.is_none() {
++            for (&slot, b) in &mut self.buffers {
++                let Some(free) = b.free.as_mut() else { continue };
++                if let Some(first) = free.take(n) {
++                    found = Some((slot, first));
++                    break;
++                }
+             }
+         }
+         let (slot, first) = match found {
+@@ -470,7 +559,7 @@ impl State {
+             None => {
+                 let slot = self.new_buffer(1, LARGE, true)?;
+                 let free = self.buffers.get_mut(&slot)?.free.as_mut()?;
+-                (slot, take_units(free, n)?)
++                (slot, free.take(n)?)
+             }
+         };
+         let offset = u64::from(first) * UNIT;
+@@ -480,7 +569,7 @@ impl State {
+                 Some(span) => Some(span),
+                 None => {
+                     if let Some(free) = b.free.as_mut() {
+-                        give(free, first, n);
++                        free.give(first, n);
+                     }
+                     add(NO_BUFFER, 1);
+                     return None;
+@@ -491,6 +580,31 @@ impl State {
+         Some((slot, offset, span))
+     }
+ 
++    /// Room for `n` units in chunks of a reserved large buffer that have
++    /// memory already: its slot and first unit, taken. Each free run that
++    /// holds them is tried at its start and at its end (beside the next
++    /// piece), the first [`FIT_LOOK`] of a buffer. A piece placed so maps
++    /// nothing new, and the chunks a released piece left partly used fill
++    /// again before an empty one is mapped: the first fit alone took the
++    /// lowest free units, whether their chunk had memory or not.
++    fn held_fit(&mut self, n: u32) -> Option<(u32, u32)> {
++        let len = u64::from(n) * UNIT;
++        for (&slot, b) in &mut self.buffers {
++            let (Some(free), Some(sparse)) = (b.free.as_mut(), b.sparse.as_ref()) else { continue };
++            let tries = free.fit_tries(n, FIT_LOOK);
++            if tries.is_empty() {
++                continue;
++            }
++            let ranges: Vec<(u64, u64)> = tries.iter().map(|&(_, at)| (u64::from(at) * UNIT, len)).collect();
++            if let Some(i) = sparse.first_held(&ranges) {
++                let (run, at) = tries[i];
++                free.take_at(run, at, n);
++                return Some((slot, at));
++            }
++        }
++        None
++    }
++
+     /// The piece at `address` is released: its space rests until the
+     /// submissions started now have finished, and the staged views' entries
+     /// of the views the title made of it end
+@@ -603,30 +717,118 @@ fn upload(len: u64) -> Option<Cut> {
+     Some(cut)
+ }
+ 
+-/// `n` units from the first free run that has them.
+-fn take_units(free: &mut BTreeMap<u32, u32>, n: u32) -> Option<u32> {
+-    let (&first, &len) = free.iter().find(|&(_, &len)| len >= n)?;
+-    free.remove(&first);
+-    if len > n {
+-        free.insert(first + n, len - n);
+-    }
+-    Some(first)
++/// Units a block of [`Free::longest`] covers.
++const BLOCK: u32 = 4096;
++
++/// A large buffer's free units: runs by their first unit (first unit →
++/// units, apart), and of each [`BLOCK`] of units the longest run that
++/// starts in it.
++///
++/// Combines LarpCity #5692 (`fit_tries`/`take_at` for held-chunk placement)
++/// with PR #1294's block-indexed search (`longest`) so both `take` and
++/// `fit_tries` skip fragmented blocks whose longest run is under `n`.
++#[derive(Debug, Default, PartialEq, Eq)]
++struct Free {
++    runs: BTreeMap<u32, u32>,
++    longest: Vec<u32>,
+ }
+ 
+-/// Units `[first, first + n)` free again, joined with their neighbours.
+-fn give(free: &mut BTreeMap<u32, u32>, mut first: u32, mut n: u32) {
+-    if let Some((&a, &len)) = free.range(..first).next_back()
+-        && a + len == first
+-    {
+-        free.remove(&a);
+-        first = a;
+-        n += len;
++impl Free {
++    /// `units` units, all free.
++    fn whole(units: u32) -> Free {
++        let mut free = Free { runs: BTreeMap::new(), longest: vec![0; units.div_ceil(BLOCK) as usize] };
++        free.insert(0, units);
++        free
++    }
++
++    fn insert(&mut self, first: u32, len: u32) {
++        self.runs.insert(first, len);
++        let block = (first / BLOCK) as usize;
++        if block >= self.longest.len() {
++            self.longest.resize(block + 1, 0);
++        }
++        self.longest[block] = self.longest[block].max(len);
++    }
++
++    fn remove(&mut self, first: u32) -> Option<u32> {
++        let len = self.runs.remove(&first)?;
++        let block = first / BLOCK;
++        if self.longest[block as usize] == len {
++            let from = block * BLOCK;
++            self.longest[block as usize] =
++                self.runs.range(from..).take_while(|&(&at, _)| at - from < BLOCK).map(|(_, &len)| len).max().unwrap_or(0);
++        }
++        Some(len)
+     }
+-    if let Some(&len) = free.get(&(first + n)) {
+-        free.remove(&(first + n));
+-        n += len;
++
++    /// `n` units from the first free run that has them.
++    fn take(&mut self, n: u32) -> Option<u32> {
++        let block = self.longest.iter().position(|&len| len >= n)? as u32;
++        let (&first, &len) = self.runs.range(block * BLOCK..).find(|&(_, &len)| len >= n)?;
++        self.remove(first);
++        if len > n {
++            self.insert(first + n, len - n);
++        }
++        Some(first)
++    }
++
++    /// Where `n` units may go, from the first `most` free runs that hold them:
++    /// (the run's first unit, the first unit taken), at the run's start and,
++    /// where it is longer, at its end. Skips blocks whose longest run is under `n`.
++    fn fit_tries(&self, n: u32, most: usize) -> Vec<(u32, u32)> {
++        let mut tries = Vec::new();
++        if most == 0 {
++            return tries;
++        }
++        let mut found = 0;
++        for (block, &longest) in self.longest.iter().enumerate() {
++            if longest < n {
++                continue;
++            }
++            let from = block as u32 * BLOCK;
++            for (&run, &len) in self.runs.range(from..).take_while(|&(&at, _)| at - from < BLOCK) {
++                if len >= n {
++                    tries.push((run, run));
++                    if len > n {
++                        tries.push((run, run + len - n));
++                    }
++                    found += 1;
++                    if found >= most {
++                        return tries;
++                    }
++                }
++            }
++        }
++        tries
++    }
++
++    /// Units `[at, at + n)` taken from the free run that starts at `run` (and
++    /// holds them): what is left of the run before and after them stays free.
++    fn take_at(&mut self, run: u32, at: u32, n: u32) {
++        let Some(len) = self.remove(run) else { return };
++        debug_assert!(run <= at && at + n <= run + len);
++        if at > run {
++            self.insert(run, at - run);
++        }
++        if run + len > at + n {
++            self.insert(at + n, run + len - at - n);
++        }
++    }
++
++    /// Units `[first, first + n)` free again, joined with their neighbours.
++    fn give(&mut self, mut first: u32, mut n: u32) {
++        if let Some((&a, &len)) = self.runs.range(..first).next_back()
++            && a + len == first
++        {
++            self.remove(a);
++            first = a;
++            n += len;
++        }
++        if let Some(len) = self.remove(first + n) {
++            n += len;
++        }
++        self.insert(first, n);
+     }
+-    free.insert(first, n);
+ }
+ 
+ static SAID_SLOTS: std::sync::Once = std::sync::Once::new();
+@@ -651,7 +853,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16)
+     if !crate::pager::in_arena(system, len.max(1)) {
+         // The object was made before, over memory in the arena, and not
+         // ended since: that piece is not its any more.
+-        if let Some(s) = state().as_mut()
++        if let Some(s) = held().as_mut()
+             && let Some(old) = s.by_object.get(&object).copied()
+         {
+             s.release(old);
+@@ -665,7 +867,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16)
+     let kind = kind_of(vtable);
+     let plen = (len as u64).max(1).next_multiple_of(UNIT);
+     let (address, id) = {
+-        let mut g = state();
++        let mut g = held();
+         let s = g.get_or_insert_with(State::default);
+         s.settle();
+         // The same object made again with no end between: its piece is
+@@ -736,7 +938,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16)
+ /// The piece made at `address` was not used after all (the title's
+ /// creation failed after it): released at once.
+ pub fn unmade(address: u64) {
+-    let mut g = state();
++    let mut g = held();
+     if let Some(s) = g.as_mut() {
+         s.release(address);
+     }
+@@ -750,7 +952,7 @@ pub fn ended(object: usize, system: usize) {
+     if RANGE[1].load(Relaxed) == 0 {
+         return;
+     }
+-    let mut g = state();
++    let mut g = held();
+     let Some(s) = g.as_mut() else { return };
+     match s.by_object.get(&object).copied() {
+         Some(address) => {
+@@ -782,7 +984,7 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
+     if !crate::host::read_title(system as *const u8, into) {
+         add(UNREADABLE, 1);
+     }
+-    let mut g = state();
++    let mut g = held();
+     let s = g.get_or_insert_with(State::default);
+     let Some(to) = s.pieces.get(&address).filter(|p| p.id == id).and_then(|p| Some((s.buffers.get(&p.slot)?.resource.clone(), p.offset)))
+     else {
+@@ -850,7 +1052,7 @@ pub(crate) fn filled(system: usize, len: usize) {
+         return;
+     }
+     let found: Vec<(u64, u64, usize, usize, u64)> = {
+-        let mut g = state();
++        let mut g = held();
+         let Some(s) = g.as_mut() else { return };
+         let (a, b) = (system, system + len);
+         let meeting = s.meeting(a, b);
+@@ -885,7 +1087,7 @@ pub(crate) fn released(system: usize, len: usize) {
+     if RANGE[1].load(Relaxed) == 0 {
+         return;
+     }
+-    let mut g = state();
++    let mut g = held();
+     let Some(s) = g.as_mut() else { return };
+     for address in s.meeting(system, system + len.max(1)) {
+         s.release(address);
+@@ -1515,3 +1717,258 @@ pub(crate) fn report(frames: f64) {
+         }
+     }
+ }
++
++#[cfg(test)]
++mod held_fit_tests {
++    use super::{BLOCK, Free};
++    use std::collections::BTreeMap;
++
++    fn check_longest(free: &Free) {
++        for (block, &longest) in free.longest.iter().enumerate() {
++            let from = block as u32 * BLOCK;
++            let real = free
++                .runs
++                .range(from..)
++                .take_while(|&(&at, _)| at - from < BLOCK)
++                .map(|(_, &len)| len)
++                .max()
++                .unwrap_or(0);
++            assert_eq!(longest, real, "block {block}");
++        }
++    }
++
++    #[test]
++    fn a_piece_tries_each_free_run_at_its_start_and_its_end_and_takes_only_its_units() {
++        // Runs: 0..4, 10..30, 40..42 (too short for 3).
++        let mut free = Free::default();
++        free.insert(0, 4);
++        free.insert(10, 20);
++        free.insert(40, 2);
++        check_longest(&free);
++        assert_eq!(free.fit_tries(3, 8), vec![(0, 0), (0, 1), (10, 10), (10, 27)]);
++        assert_eq!(free.fit_tries(3, 1), vec![(0, 0), (0, 1)]);
++        assert_eq!(free.fit_tries(3, 0), vec![]);
++        // Taken at a run's end: the start stays free; in its middle: both sides.
++        free.take_at(10, 27, 3);
++        check_longest(&free);
++        assert_eq!(free.runs, BTreeMap::from([(0, 4), (10, 17), (40, 2)]));
++        free.take_at(10, 12, 3);
++        check_longest(&free);
++        assert_eq!(free.runs, BTreeMap::from([(0, 4), (10, 2), (15, 12), (40, 2)]));
++        // Given back, the units join their neighbours again.
++        free.give(12, 3);
++        free.give(27, 3);
++        check_longest(&free);
++        assert_eq!(free.runs, BTreeMap::from([(0, 4), (10, 20), (40, 2)]));
++        assert_eq!(free.take(5), Some(10));
++        check_longest(&free);
++    }
++
++    #[test]
++    fn fit_tries_skips_short_blocks_and_matches_linear_order() {
++        let mut free = Free::default();
++        free.insert(0, 2);
++        free.insert(BLOCK + 10, 2);
++        free.insert(3 * BLOCK + 5, 10);
++        free.insert(5 * BLOCK + 1, 4);
++        check_longest(&free);
++        assert_eq!(
++            free.fit_tries(4, 8),
++            vec![(3 * BLOCK + 5, 3 * BLOCK + 5), (3 * BLOCK + 5, 3 * BLOCK + 11), (5 * BLOCK + 1, 5 * BLOCK + 1)]
++        );
++        assert_eq!(free.fit_tries(4, 1), vec![(3 * BLOCK + 5, 3 * BLOCK + 5), (3 * BLOCK + 5, 3 * BLOCK + 11)]);
++    }
++}
++
++#[cfg(test)]
++mod raised_tests {
++    use windows::Win32::System::Threading::{
++        GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL,
++        THREAD_PRIORITY_IDLE, THREAD_PRIORITY_TIME_CRITICAL,
++    };
++
++    use super::{ABOVE_NORMAL, HIGHEST, NO_PRIORITY, Raised, held, raised_from};
++
++    #[test]
++    fn only_a_thread_under_the_frames_threads_is_raised() {
++        for under in [THREAD_PRIORITY_IDLE.0, -2, THREAD_PRIORITY_BELOW_NORMAL.0, 0] {
++            assert_eq!(raised_from(under), Some(HIGHEST));
++        }
++        for level in [ABOVE_NORMAL, HIGHEST, THREAD_PRIORITY_TIME_CRITICAL.0, NO_PRIORITY] {
++            assert_eq!(raised_from(level), None);
++        }
++    }
++
++    /// The title's thread below normal holds the state above the frame's
++    /// threads and is back where it was once it lets go; a thread already
++    /// level with them is left alone.
++    #[test]
++    fn a_thread_below_normal_holds_the_state_raised_and_goes_back() {
++        std::thread::spawn(|| {
++            let priority = || unsafe { GetThreadPriority(GetCurrentThread()) };
++            let set = |p: THREAD_PRIORITY| unsafe { SetThreadPriority(GetCurrentThread(), p) }.expect("priority set");
++            for low in [THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_IDLE] {
++                set(low);
++                {
++                    let state = held();
++                    assert_eq!(priority(), HIGHEST);
++                    drop(state);
++                }
++                assert_eq!(priority(), low.0);
++            }
++            set(THREAD_PRIORITY_ABOVE_NORMAL);
++            let raised = Raised::now();
++            assert_eq!(priority(), ABOVE_NORMAL);
++            drop(raised);
++            assert_eq!(priority(), ABOVE_NORMAL);
++        })
++        .join()
++        .expect("the thread ran");
++    }
++}
++
++#[cfg(test)]
++mod free_tests {
++    use std::collections::BTreeMap;
++
++    use super::{BLOCK, Free, UNITS};
++
++    /// The search as it was: every run walked from the first.
++    fn take_walking(free: &mut BTreeMap<u32, u32>, n: u32) -> Option<u32> {
++        let (&first, &len) = free.iter().find(|&(_, &len)| len >= n)?;
++        free.remove(&first);
++        if len > n {
++            free.insert(first + n, len - n);
++        }
++        Some(first)
++    }
++
++    fn give_walking(free: &mut BTreeMap<u32, u32>, mut first: u32, mut n: u32) {
++        if let Some((&a, &len)) = free.range(..first).next_back()
++            && a + len == first
++        {
++            free.remove(&a);
++            first = a;
++            n += len;
++        }
++        if let Some(&len) = free.get(&(first + n)) {
++            free.remove(&(first + n));
++            n += len;
++        }
++        free.insert(first, n);
++    }
++
++    fn check(free: &Free) {
++        for (block, &longest) in free.longest.iter().enumerate() {
++            let from = block as u32 * BLOCK;
++            let real = free.runs.range(from..).take_while(|&(&at, _)| at - from < BLOCK).map(|(_, &len)| len).max().unwrap_or(0);
++            assert_eq!(longest, real, "block {block}");
++        }
++    }
++
++    /// Pieces made and released in a long random order take the same units
++    /// as the walk took, and leave the same runs free.
++    #[test]
++    fn the_first_run_found_by_blocks_is_the_one_the_walk_found() {
++        for seed in 1..=6u64 {
++            let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
++            let mut next = move || {
++                state ^= state << 13;
++                state ^= state >> 7;
++                state ^= state << 17;
++                state
++            };
++            let mut walked = BTreeMap::from([(0, UNITS)]);
++            let mut free = Free::whole(UNITS);
++            let mut held: Vec<(u32, u32)> = Vec::new();
++            for step in 0..60_000 {
++                let r = next();
++                // Mostly small pieces, some large, a few huge; releases keep about as many held as made.
++                let n = match r % 100 {
++                    0 => 100_000 + (r >> 8) as u32 % 300_000,
++                    1..=9 => 2_000 + (r >> 8) as u32 % 20_000,
++                    _ => 1 + (r >> 8) as u32 % 400,
++                };
++                if held.len() < 200 || (r >> 40) % 2 == 0 {
++                    let (a, b) = (take_walking(&mut walked, n), free.take(n));
++                    assert_eq!(a, b, "seed {seed} step {step}: {n} units");
++                    if let Some(first) = a {
++                        held.push((first, n));
++                    }
++                } else {
++                    let (first, n) = held.swap_remove((r >> 20) as usize % held.len());
++                    give_walking(&mut walked, first, n);
++                    free.give(first, n);
++                }
++                if step % 997 == 0 {
++                    assert_eq!(free.runs, walked, "seed {seed} step {step}");
++                    check(&free);
++                }
++            }
++            for (first, n) in held.drain(..) {
++                give_walking(&mut walked, first, n);
++                free.give(first, n);
++            }
++            assert_eq!(free.runs, BTreeMap::from([(0, UNITS)]), "seed {seed}: everything given back is one run again");
++            assert_eq!(free, Free::whole(UNITS));
++        }
++    }
++
++    #[test]
++    fn a_run_is_found_whatever_lies_before_it() {
++        let mut free = Free::whole(10 * BLOCK);
++        // Slivers at the start of every block but the last, then one run that fits.
++        let mut held = Vec::new();
++        while let Some(first) = free.take(3) {
++            held.push(first);
++            if first >= 9 * BLOCK {
++                break;
++            }
++        }
++        // Every other one given back, the last kept: slivers of three with a held piece between.
++        for &first in held[..held.len() - 1].iter().step_by(2) {
++            free.give(first, 3);
++        }
++        check(&free);
++        // Nothing of four units before the last block's rest.
++        let rest = *held.last().unwrap() + 3;
++        assert_eq!(free.take(4), Some(rest));
++        assert_eq!(free.take(3), Some(0));
++        assert_eq!(free.take(10 * BLOCK), None);
++        assert_eq!(Free::whole(0).take(1), None);
++        assert_eq!(Free::default().take(1), None);
++    }
++
++    /// How long the two searches take with the free units in slivers: said, not asserted on.
++    #[test]
++    fn the_search_does_not_walk_the_slivers() {
++        let mut walked = BTreeMap::from([(0, UNITS)]);
++        let mut free = Free::whole(UNITS);
++        // Every other three-unit piece of the first 90% given back: 150,000 runs too short for a piece of four.
++        let mut first = 0;
++        while first + 3 <= UNITS / 10 * 9 {
++            assert_eq!(take_walking(&mut walked, 3), free.take(3));
++            first += 3;
++        }
++        let mut at = 0;
++        while at + 3 <= UNITS / 10 * 9 {
++            give_walking(&mut walked, at, 3);
++            free.give(at, 3);
++            at += 6;
++        }
++        let began = std::time::Instant::now();
++        let mut a = Vec::new();
++        for _ in 0..200 {
++            a.push(take_walking(&mut walked, 4));
++        }
++        let walking = began.elapsed();
++        let began = std::time::Instant::now();
++        let mut b = Vec::new();
++        for _ in 0..200 {
++            b.push(free.take(4));
++        }
++        let by_blocks = began.elapsed();
++        assert_eq!(a, b);
++        println!("200 pieces of four units behind {} slivers: walking {walking:?}, by blocks {by_blocks:?}", free.runs.len());
++    }
++}
+diff --git a/crates/larp-gpu/src/pipeline/manifest.rs b/crates/larp-gpu/src/pipeline/manifest.rs
+index 815dc3e..a823a2d 100644
+--- a/crates/larp-gpu/src/pipeline/manifest.rs
++++ b/crates/larp-gpu/src/pipeline/manifest.rs
+@@ -146,6 +146,14 @@ const RUNTIME_ONLY: &[&str] = &[
+     "LARP_MMCSS_RELAY",
+     "LARP_ALIAS_TILED",
+     "LARP_LATEWARP_PATH",
++    // Render optimization and upscaler scale switches: runtime-only (do not alter pipeline or shader descriptions).
++    "LARP_OPT_VIEW_MIRROR",
++    "LARP_OPT_RELEASE_HELD",
++    "LARP_UPSCALER_SCALE",
++    // Loader: rewrite the title's monitorx/mwaitx/insertq code, not a shader.
++    "LARP_PATCH_WAITS",
++    // Loader: runs insertq natively where it first faults, not a shader.
++    "LARP_PATCH_INSERTQ",
+ ];
+ /// Nor do those with these prefixes.
+ const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP"];
+@@ -742,6 +750,7 @@ mod tests {
+             "LARP_THIN_THREADS", "LARP_THIN_EARLY_PRIORITY", "LARP_THIN_LARGEST_FIRST", "LARP_THIN_TRACE_MS",
+             "LARP_DRIVER_CACHE_TRIM", "LARP_KEEP_MIN_FREE_MB", "LARP_INFLATE_CACHE_MB", "LARP_INFLATE_STATS", "LARP_ARENA_KEEP",
+             "LARP_RR_FRESH_FRAMES", "LARP_PSO_BIND_TRACE_US", "LARP_PSO_PREBIND",
++            "LARP_OPT_VIEW_MIRROR", "LARP_OPT_RELEASE_HELD", "LARP_UPSCALER_SCALE", "LARP_PATCH_WAITS", "LARP_PATCH_INSERTQ",
+         ] {
+             let entries = with(key).unwrap_or_else(|| panic!("{key} invalidated the manifest"));
+             assert_eq!(entries.get(&name(1)), Some(&name(2)));
+diff --git a/crates/larp-gpu/src/renderopt.rs b/crates/larp-gpu/src/renderopt.rs
+index ccfe244..d97dc8a 100644
+--- a/crates/larp-gpu/src/renderopt.rs
++++ b/crates/larp-gpu/src/renderopt.rs
+@@ -4,14 +4,19 @@ use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, TryLockError};
+ 
+ use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DIMENSION_BUFFER, ID3D12Resource};
+ 
+-fn enabled(var: &str) -> bool {
+-    // The other render options remain opt-in. They are independent of slot locking.
+-    std::env::var(var).is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
++fn disabled_value(v: &str) -> bool {
++    let v = v.trim();
++    v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false")
++}
++
++fn enabled_by_default(var: &str) -> bool {
++    // Enabled by default on the Alder Lake / RTX 3060 custom build; set to 0/off/false for A/B comparison.
++    !std::env::var(var).is_ok_and(|v| disabled_value(&v))
+ }
+ 
+ pub(crate) fn release_held() -> bool {
+     static ENABLED: OnceLock<bool> = OnceLock::new();
+-    *ENABLED.get_or_init(|| enabled("LARP_OPT_RELEASE_HELD"))
++    *ENABLED.get_or_init(|| enabled_by_default("LARP_OPT_RELEASE_HELD"))
+ }
+ 
+ // Streaming bursts can touch several thousand descriptors in one drain.
+@@ -138,6 +143,17 @@ mod made_tests {
+         assert_eq!(made.lock(0).get(), 42);
+         assert_eq!(made.lock(1).get(), 0);
+     }
++
++    #[test]
++    fn default_on_renderopt_switch_recognizes_opt_out_values() {
++        use super::disabled_value;
++        for off in ["0", " 0 ", "off", "OFF", "false", "False"] {
++            assert!(disabled_value(off), "{off:?}");
++        }
++        for on in ["", "1", "on", "true", "yes"] {
++            assert!(!disabled_value(on), "{on:?}");
++        }
++    }
+ }
+ 
+ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+@@ -163,7 +179,7 @@ impl Mirror {
+     pub(crate) fn new(words: usize, slots: usize) -> Option<Box<Self>> {
+         static ENABLED: OnceLock<bool> = OnceLock::new();
+         ENABLED
+-            .get_or_init(|| enabled("LARP_OPT_VIEW_MIRROR"))
++            .get_or_init(|| enabled_by_default("LARP_OPT_VIEW_MIRROR"))
+             .then(|| {
+                 Box::new(Self {
+                     strides: (0..words).map(|_| AtomicU32::new(0)).collect(),
+diff --git a/crates/larp-gpu/src/sparse.rs b/crates/larp-gpu/src/sparse.rs
+index 66ef117..a33e0de 100644
+--- a/crates/larp-gpu/src/sparse.rs
++++ b/crates/larp-gpu/src/sparse.rs
+@@ -77,6 +77,30 @@ const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
+ 
+ /// How long a mapped chunk stands with no user before it is unmapped, in microseconds.
+ const IDLE_US: u64 = 2_000_000;
++/// The same while the card's use is past its target (`crate::cardmem`): an empty chunk's
++/// memory is what the card lacks then, and a quarter of a second still spares the chunks a
++/// structure freed and built again a frame later. (LarpCity PR #5692, `9f0a1e6f`.)
++const IDLE_TIGHT_US: u64 = 250_000;
++
++/// Whether the card's use is past its target, as the frame's pressure step last saw it
++/// ([`set_tight`]).
++static TIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++
++/// The card's use is (or is no longer) past its target: called once a frame
++/// (`crate::cardmem::pressure_tick`).
++pub(crate) fn set_tight(tight: bool) {
++    TIGHT.store(tight, Ordering::Relaxed);
++}
++
++/// How long a chunk with no user stands mapped, by whether the card's use is past its target.
++fn idle_us(tight: bool) -> u64 {
++    if tight { IDLE_TIGHT_US } else { IDLE_US }
++}
++
++/// [`idle_us`] now.
++fn idle_now() -> u64 {
++    idle_us(TIGHT.load(Ordering::Relaxed))
++}
+ 
+ /// What a buffer is for, for the counts.
+ #[derive(Clone, Copy, PartialEq, Eq)]
+@@ -312,6 +336,18 @@ impl Sparse {
+     }
+ 
+     /// The buffer (its width the size asked for, on its chunk).
++    /// The first of `ranges` (bytes at, length) whose every chunk has memory now (taken or
++    /// mapped): a span of it maps nothing new. One look under the lock for all of them.
++    /// (LarpCity PR #5692, `9f0a1e6f`.)
++    pub(crate) fn first_held(&self, ranges: &[(u64, u64)]) -> Option<usize> {
++        let r = registry();
++        let entry = r.buffers.get(&self.id)?;
++        ranges.iter().position(|&(at, len)| {
++            span_chunks(self.width, self.chunk, at, len)
++                .is_some_and(|(first, last)| (first..=last).all(|c| entry.chunks.contains_key(&c)))
++        })
++    }
++
+     pub(crate) fn resource(&self) -> &ID3D12Resource {
+         &self.resource
+     }
+@@ -324,8 +360,7 @@ impl Sparse {
+         if at >= self.width {
+             return None;
+         }
+-        let end = (at + len.max(1)).min(self.width);
+-        let (first, last) = ((at / self.chunk) as u32, ((end - 1) / self.chunk) as u32);
++        let (first, last) = span_chunks(self.width, self.chunk, at, len)?;
+         let host = crate::host::host()?;
+         let mut r = registry();
+         let Registry { buffers, to_map, .. } = &mut *r;
+@@ -426,7 +461,7 @@ fn release(r: &mut Registry, id: u64, first: u32, last: u32) {
+             k.idle_at = Some(now);
+             idle.push_back((now, id, c));
+             if let Some(&(front_at, _, _)) = idle.front() {
+-                NEXT_IDLE_US.store(front_at.saturating_add(IDLE_US), Ordering::Release);
++                NEXT_IDLE_US.store(front_at.saturating_add(idle_now()), Ordering::Release);
+             }
+         } else {
+             entry.chunks.remove(&c);
+@@ -445,6 +480,16 @@ struct Op {
+     heap: Option<(ID3D12Heap, u32)>,
+ }
+ 
++/// The chunks the `len` bytes at `at` touch in a buffer of `width` bytes cut in chunks of
++/// `chunk`: the first and the last; `None` for bytes past its end.
++fn span_chunks(width: u64, chunk: u64, at: u64, len: u64) -> Option<(u32, u32)> {
++    if at >= width {
++        return None;
++    }
++    let end = (at + len.max(1)).min(width);
++    Some(((at / chunk) as u32, ((end - 1) / chunk) as u32))
++}
++
+ /// The buffers' queue operations, ahead of the lists of the submission being prepared
+ /// (`Host::submit`, under the submission lock): every taken chunk mapped; every chunk idle for
+ /// [`IDLE_US`], and every mapped chunk of a buffer that ended, mapped to NULL, its piece going
+@@ -464,6 +509,7 @@ pub(crate) fn send(host: &crate::host::Host) {
+         }
+         now
+     };
++    let idle_for = idle_now();
+     let (mut maps, mut unmaps) = (Vec::new(), Vec::new());
+     // Whether a chunk of the pieces' buffers is among those mapped (module comment).
+     let mut geometry = false;
+@@ -492,7 +538,7 @@ pub(crate) fn send(host: &crate::host::Host) {
+             MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
+         }
+         while let Some(&(at, id, c)) = idle.front() {
+-            if at + IDLE_US > now {
++            if at + idle_for > now {
+                 break;
+             }
+             idle.pop_front();
+@@ -526,7 +572,7 @@ pub(crate) fn send(host: &crate::host::Host) {
+         }
+         URGENT.store(!to_map.is_empty() || !dead.is_empty(), Ordering::Release);
+         NEXT_IDLE_US.store(
+-            idle.front().map_or(u64::MAX, |&(at, _, _)| at.saturating_add(IDLE_US)),
++            idle.front().map_or(u64::MAX, |&(at, _, _)| at.saturating_add(idle_for)),
+             Ordering::Release,
+         );
+     }
+@@ -576,6 +622,204 @@ fn coalesce_runs(sorted: impl IntoIterator<Item = TileRun>) -> Vec<TileRun> {
+     out
+ }
+ 
++// Moving chunks (the pieces' buffers only; LarpCity PR #5692, `9f0a1e6f`,
++// `02a1cad0`, `d07fc42f`). A chunk heap goes back only once its last chunk
++// does (`crate::heaps` `TILE_HEAP`), and chunks are let go in no order a heap
++// can follow: a 6 GB card held 360-540 MB free in its chunk heaps, none
++// empty. A chunk of the pieces' buffers can move, as nothing holds its
++// memory but its mapping: its bytes are copied to a piece of a fuller heap
++// and the chunk mapped there, on the graphics queue behind every copy-queue
++// write and compute flight sent so far, as an unmapping goes
++// (`Host::tiles_send`): a write sent before the move is in the bytes
++// copied, one sent after it lands in the new piece (the copy queue goes
++// behind the move's fence, `Host::geometry_tiles_sent`). The copy goes into
++// a scratch reserved buffer mapped to the new pieces for it, and unmapped
++// behind it. The old piece goes back once the submission has finished.
++// Structures' chunks do not move ("mapping a tile into or out of an
++// acceleration structure invalidates that tile's contents"); the
++// positions' pool is left as it is.
++
++/// The most chunk bytes moved for one submission: the scratch buffer's size.
++const MOVE_MOST: u64 = 16 << 20;
++/// Chunks move while the chunk heaps hold at least this much free and a
++/// quarter of their bytes is free; out of heaps at most three quarters taken
++/// (at half, a run kept 240-290 MB free in some 55 heaps).
++const MOVE_SLACK: u64 = 48 << 20;
++const MOVE_SPARSE_MILLI: u64 = 750;
++/// Submissions between two looks for chunks to move.
++const MOVE_EVERY: u64 = 2;
++/// Chunks with no room in a fuller heap a look passes over before it ends.
++const MOVE_MOST_REFUSED: u32 = 16;
++
++/// Chunks moved since the start, and their bytes.
++static MOVED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
++
++/// For the card memory summary: [`MOVED`].
++pub(crate) fn moved() -> [u64; 2] {
++    [MOVED[0].load(Ordering::Relaxed), MOVED[1].load(Ordering::Relaxed)]
++}
++
++/// Whether the chunk heaps (each: number, free bytes, size) are worth moving
++/// chunks in ([`MOVE_SLACK`]), and if so the heaps to empty: their numbers,
++/// each with its free bytes. Near the card's target (`card_over`) the
++/// quarter free is not waited for.
++fn move_from(heaps: &[(usize, u64, u64)], card_over: bool) -> Option<Vec<(usize, u64)>> {
++    let (free, size) = heaps.iter().fold((0, 0), |(f, s), &(_, free, size)| (f + free, s + size));
++    if free < MOVE_SLACK || (!card_over && free * 4 < size) {
++        return None;
++    }
++    let from: Vec<(usize, u64)> = heaps
++        .iter()
++        .filter(|&&(_, free, size)| free < size && (size - free) * 1000 <= size * MOVE_SPARSE_MILLI)
++        .map(|&(i, free, _)| (i, free))
++        .collect();
++    (!from.is_empty()).then_some(from)
++}
++
++/// The scratch buffer moves copy through: reserved, [`MOVE_MOST`] bytes,
++/// made once (`None` where it cannot be).
++struct Scratch(Option<ID3D12Resource>);
++// SAFETY: D3D12 objects are free-threaded.
++unsafe impl Send for Scratch {}
++// SAFETY: as above.
++unsafe impl Sync for Scratch {}
++
++fn scratch() -> Option<ID3D12Resource> {
++    static SCRATCH: std::sync::OnceLock<Scratch> = std::sync::OnceLock::new();
++    SCRATCH
++        .get_or_init(|| {
++            let made = (|| {
++                let host = crate::host::host()?;
++                let desc = D3D12_RESOURCE_DESC {
++                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
++                    Width: MOVE_MOST,
++                    Height: 1,
++                    DepthOrArraySize: 1,
++                    MipLevels: 1,
++                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
++                    ..Default::default()
++                };
++                let mut made: Option<ID3D12Resource> = None;
++                // SAFETY: plain creation of a buffer.
++                unsafe { host.device.CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made) }.ok()?;
++                made
++            })();
++            Scratch(made)
++        })
++        .0
++        .clone()
++}
++
++/// Chunks to move for one submission ([`moves`]): each chunk's buffer, first
++/// tile and tiles, and the heap and its first tile it goes to; the pieces
++/// they leave (to go back once the submission has finished); the scratch
++/// buffer.
++pub(crate) struct Moves {
++    moves: Vec<Op>,
++    pub(crate) old: Vec<crate::heaps::Tiles>,
++    scratch: ID3D12Resource,
++}
++
++impl Moves {
++    /// The copies into the scratch buffer, recorded on `list`: each chunk
++    /// in turn from the scratch's start.
++    ///
++    /// # Safety
++    /// `list` is open; the buffers are live.
++    pub(crate) unsafe fn record(&self, list: &ID3D12GraphicsCommandList) {
++        let mut at = 0;
++        for m in &self.moves {
++            let bytes = u64::from(m.tiles) * TILE;
++            // SAFETY: the caller's; both ranges lie in their buffers.
++            unsafe { list.CopyBufferRegion(&self.scratch, at, &m.resource, u64::from(m.tile) * TILE, bytes) };
++            at += bytes;
++        }
++    }
++
++    /// On `queue`, in order: the scratch mapped to the new pieces, `list`
++    /// (the copies, [`Moves::record`]), the chunks mapped to the new
++    /// pieces, the scratch mapped to NULL.
++    pub(crate) fn send(&self, queue: &ID3D12CommandQueue, list: &ID3D12CommandList) {
++        let mut scratch_maps = Vec::with_capacity(self.moves.len());
++        let mut at = 0;
++        for m in &self.moves {
++            scratch_maps.push(Op { resource: self.scratch.clone(), tile: at, tiles: m.tiles, heap: m.heap.clone() });
++            at += m.tiles;
++        }
++        update(queue, &mut scratch_maps);
++        // SAFETY: a closed list of ours.
++        unsafe { queue.ExecuteCommandLists(&[Some(list.clone())]) };
++        let mut chunks: Vec<Op> = self
++            .moves
++            .iter()
++            .map(|m| Op { resource: m.resource.clone(), tile: m.tile, tiles: m.tiles, heap: m.heap.clone() })
++            .collect();
++        update(queue, &mut chunks);
++        update(queue, &mut [Op { resource: self.scratch.clone(), tile: 0, tiles: at, heap: None }]);
++    }
++}
++
++/// Chunks of the pieces' buffers to move out of the emptiest chunk heaps
++/// into fuller ones (comment above), [`MOVE_MOST`] bytes at most, each
++/// already counted as lying where it goes; `None` with nothing to move.
++/// Under the submission lock, after [`send`], every [`MOVE_EVERY`]
++/// submissions.
++pub(crate) fn moves() -> Option<Moves> {
++    static LOOKS: AtomicU64 = AtomicU64::new(0);
++    if !LOOKS.fetch_add(1, Ordering::Relaxed).is_multiple_of(MOVE_EVERY) {
++        return None;
++    }
++    // Near the card's target the quarter is not waited for (as the texture
++    // heaps' compaction): 32 heaps held 97 MB free (19%) with the card at
++    // its target and no chunk moving.
++    let card_over = crate::cardmem::figures().is_some_and(|f| f.used + f.reserve() / 2 > f.target());
++    let from = move_from(&crate::heaps::tile_heaps(), card_over)?;
++    let scratch = scratch()?;
++    let mut r = registry();
++    let (mut moves, mut old, mut bytes, mut refused) = (Vec::new(), Vec::new(), 0, 0);
++    'buffers: for e in r.buffers.values_mut().filter(|e| e.class == Class::Geometry && !e.dead) {
++        let tiles = (e.chunk / TILE) as u32;
++        for (&c, k) in &mut e.chunks {
++            if bytes + e.chunk > MOVE_MOST {
++                break 'buffers;
++            }
++            // Mapped and held: a chunk waiting for its mapping is mapped
++            // where it is, an idle one goes by itself.
++            if !k.mapped || k.users == 0 {
++                continue;
++            }
++            let Some(&(_, free)) = from.iter().find(|&&(i, _)| i == k.tiles.number()) else { continue };
++            // No fuller heap with room for this chunk: others may still
++            // have one. Ending the look here had the same first chunk end
++            // every look, and the moves stopped with 311 MB free in 48
++            // chunk heaps.
++            let Some(new) = crate::heaps::tiles_fuller(e.class.pool(), e.chunk, free) else {
++                refused += 1;
++                if refused >= MOVE_MOST_REFUSED {
++                    break 'buffers;
++                }
++                continue;
++            };
++            moves.push(Op {
++                resource: e.resource.clone(),
++                tile: c * tiles,
++                tiles,
++                heap: Some((new.heap().clone(), (new.at() / TILE) as u32)),
++            });
++            old.push(std::mem::replace(&mut k.tiles, new));
++            bytes += e.chunk;
++        }
++    }
++    drop(r);
++    if moves.is_empty() {
++        return None;
++    }
++    MOVED[0].fetch_add(moves.len() as u64, Ordering::Relaxed);
++    MOVED[1].fetch_add(bytes, Ordering::Relaxed);
++    Some(Moves { moves, old, scratch })
++}
++
+ /// `ops` on `queue`: one `UpdateTileMappings` a buffer and heap (to NULL: a buffer),
+ /// with contiguous tile runs coalesced into fewer regions/ranges.
+ fn update(queue: &ID3D12CommandQueue, ops: &mut [Op]) {
+@@ -689,3 +933,40 @@ mod tests {
+         );
+     }
+ }
++
++#[cfg(test)]
++mod move_tests {
++    use super::{IDLE_TIGHT_US, IDLE_US, idle_us, move_from, span_chunks};
++
++    #[test]
++    fn chunks_move_only_out_of_emptier_heaps_while_the_chunk_heaps_hold_much_free() {
++        const M: u64 = 1 << 20;
++        // Too little free in all: nothing moves.
++        assert_eq!(move_from(&[(0, 8 * M, 16 * M), (1, 2 * M, 16 * M)], false), None);
++        // Enough free: the heaps at most three quarters taken, not an empty one.
++        let heaps = [(0, 14 * M, 16 * M), (1, 2 * M, 16 * M), (2, 16 * M, 16 * M), (3, 8 * M, 16 * M), (4, 12 * M, 16 * M)];
++        assert_eq!(move_from(&heaps, false), Some(vec![(0, 14 * M), (3, 8 * M), (4, 12 * M)]));
++        // A quarter free at least, whatever the bytes.
++        let full: Vec<_> = (0..40).map(|i| (i, M, 16 * M)).chain([(40, 12 * M, 16 * M)]).collect();
++        assert_eq!(move_from(&full, false), None);
++        // Near the card's target the slack alone decides: 32 heaps, 97 MB free.
++        let near: Vec<_> = (0..32).map(|i| (i, if i < 8 { 9 * M } else { M + M / 32 }, 16 * M)).collect();
++        assert_eq!(move_from(&near, false), None);
++        assert_eq!(move_from(&near, true).map(|from| from.len()), Some(8));
++    }
++
++    #[test]
++    fn empty_chunks_go_sooner_while_the_card_is_past_its_target() {
++        assert_eq!(idle_us(false), IDLE_US);
++        assert_eq!(idle_us(true), IDLE_TIGHT_US);
++        assert!(IDLE_TIGHT_US < IDLE_US && IDLE_TIGHT_US >= 100_000);
++    }
++
++    #[test]
++    fn a_span_names_the_chunks_its_bytes_touch() {
++        assert_eq!(span_chunks(16, 4, 3, 0), Some((0, 0)));
++        assert_eq!(span_chunks(16, 4, 3, 2), Some((0, 1)));
++        assert_eq!(span_chunks(16, 4, 12, 100), Some((3, 3)));
++        assert_eq!(span_chunks(16, 4, 16, 1), None);
++    }
++}
+diff --git a/crates/larp-gpu/src/submitahead.rs b/crates/larp-gpu/src/submitahead.rs
+index 893d50f..4a0da50 100644
+--- a/crates/larp-gpu/src/submitahead.rs
++++ b/crates/larp-gpu/src/submitahead.rs
+@@ -49,17 +49,24 @@ use std::time::Instant;
+ /// Maximum queued calls before the title thread waits for room (counted).
+ const MOST_QUEUED: usize = 64;
+ 
+-/// Whether an opt-in switch value enables the feature (`1`, `on`, `true`).
+-fn opted_value(v: &str) -> bool {
++/// Whether an explicit switch value disables a default-on feature (`0`, `off`, `false`).
++fn disabled_value(v: &str) -> bool {
+     let v = v.trim();
+-    v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
++    v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false")
+ }
+ 
+-/// Whether `LARP_SUBMIT_AHEAD=1` is active (opt-in, default off).
++/// Evaluates `LARP_SUBMIT_AHEAD` (default on; `0`/`off`/`false` opts out for A/B).
++fn enabled_from(value: Option<&str>) -> bool {
++    !value.is_some_and(disabled_value)
++}
++
++/// Whether `LARP_SUBMIT_AHEAD` is active (default on; `LARP_SUBMIT_AHEAD=0` or `off` disables).
+ pub(crate) fn on() -> bool {
+     static ON: OnceLock<bool> = OnceLock::new();
+     *ON.get_or_init(|| {
+-        if !std::env::var("LARP_SUBMIT_AHEAD").is_ok_and(|v| opted_value(&v)) {
++        let raw = std::env::var("LARP_SUBMIT_AHEAD").ok();
++        if !enabled_from(raw.as_deref()) {
++            tracing::info!("submit ahead (LARP_SUBMIT_AHEAD): disabled by environment");
+             return false;
+         }
+         if !crate::host::late() {
+@@ -67,8 +74,8 @@ pub(crate) fn on() -> bool {
+             return false;
+         }
+         tracing::info!(
+-            "submit ahead (LARP_SUBMIT_AHEAD=1): title queue calls run in order on larp-submit-ahead; \
+-             ExecuteCommandLists returns once host lists are detached"
++            "submit ahead (LARP_SUBMIT_AHEAD): enabled by default; title queue calls run in order on larp-submit-ahead \
++             (set LARP_SUBMIT_AHEAD=0 to disable)"
+         );
+         true
+     })
+@@ -232,6 +239,7 @@ fn run(work: Work) {
+ fn worker() {
+     WORKER.set(true);
+     crate::host::frame_thread();
++    crate::host::disable_thread_power_throttling();
+     // Match the title's submit thread priority so queued submissions are not delayed behind bulk workers.
+     // SAFETY: GetCurrentThread returns a valid pseudo-handle for this thread.
+     unsafe {
+@@ -312,21 +320,24 @@ pub(crate) fn line(frames: f64) {
+ 
+ #[cfg(test)]
+ mod tests {
+-    use super::{Drain, Work, opted_value, push, wait_all};
++    use super::{Drain, Work, enabled_from, push, wait_all};
+     use std::sync::{Arc, Mutex};
+ 
+     #[test]
+-    fn opt_in_parsing_accepts_expected_values() {
+-        assert!(opted_value("1"));
+-        assert!(opted_value(" 1 "));
+-        assert!(opted_value("on"));
+-        assert!(opted_value("ON"));
+-        assert!(opted_value("true"));
+-        assert!(!opted_value("0"));
+-        assert!(!opted_value("off"));
+-        assert!(!opted_value("false"));
+-        assert!(!opted_value(""));
+-        assert!(!opted_value("2"));
++    fn default_on_parsing_respects_opt_out_values() {
++        assert!(enabled_from(None));
++        assert!(enabled_from(Some("")));
++        assert!(enabled_from(Some("1")));
++        assert!(enabled_from(Some(" 1 ")));
++        assert!(enabled_from(Some("on")));
++        assert!(enabled_from(Some("ON")));
++        assert!(enabled_from(Some("true")));
++        assert!(!enabled_from(Some("0")));
++        assert!(!enabled_from(Some(" 0 ")));
++        assert!(!enabled_from(Some("off")));
++        assert!(!enabled_from(Some("OFF")));
++        assert!(!enabled_from(Some("false")));
++        assert!(!enabled_from(Some("FALSE")));
+     }
+ 
+     /// Calls run in strict FIFO order even past a full line, and `wait_all` waits for completion.
+diff --git a/crates/larp-loader/src/console_insn.rs b/crates/larp-loader/src/console_insn.rs
+index b77d385..7ed5a55 100644
+--- a/crates/larp-loader/src/console_insn.rs
++++ b/crates/larp-loader/src/console_insn.rs
+@@ -20,12 +20,24 @@
+ //! per instruction address ([`Answers`]). Nothing on the path of every
+ //! exception allocates or blocks.
+ //!
+-//! The decoding, the bit-field arithmetic and the loop's arithmetic touch no
+-//! Windows interface; the rest is compiled for Windows only.
++//! The title also waits in spin loops of `monitorx` and `mwaitx`, one
++//! exception per turn of the loop (tens of thousands a second). On a host
++//! without them each one's site in the title's code is patched in place the
++//! first time it faults ([`patch_wait`]), so that the loop runs natively.
++//!
++//! The decoding, the bit-field arithmetic, the loop's arithmetic and the
++//! patch's bytes touch no Windows interface; the rest is compiled for Windows
++//! only.
++//!
++//! `insertq` with immediates is not emulated past its first execution at a
++//! site: it becomes a call to native code ([`insertq_thunk`]).
++
++mod insertq_thunk;
+ 
+ use iced_x86::{Code, Decoder, DecoderError, DecoderOptions, OpKind, Register};
+ #[cfg(windows)]
+-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
++use std::sync::atomic::{AtomicBool, AtomicU32};
++use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+ #[cfg(windows)]
+ use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, FlushInstructionCache, M128A};
+ #[cfg(windows)]
+@@ -60,6 +72,18 @@ const CLWB_LEN: std::ops::RangeInclusive<u64> = 4..=15;
+ const CALLER_READS: u64 = 15;
+ /// The emulated count from which every power of two is reported.
+ const REPORT_FROM: u64 = 1 << 16;
++/// The switch that turns the in-place patch of `monitorx` and `mwaitx` off,
++/// so that each is emulated at every execution (for comparison).
++const PATCH_WAITS: &str = "LARP_PATCH_WAITS";
++/// The plain encodings of `monitorx` and `mwaitx`, the only ones patched.
++const MONITORX: [u8; 3] = [0x0f, 0x01, 0xfa];
++const MWAITX: [u8; 3] = [0x0f, 0x01, 0xfb];
++/// What a patched `monitorx` becomes: `nop dword [rax]`, which reads nothing.
++const MONITORX_PATCHED: [u8; 3] = [0x0f, 0x1f, 0x00];
++/// What a patched `mwaitx` becomes: `pause`, `nop`.
++const MWAITX_PATCHED: [u8; 3] = [0xf3, 0x90, 0x90];
++/// The wait sites remembered; once they are all taken, no more are patched.
++const SITES: usize = 64;
+ 
+ /// The arithmetic flags in RFLAGS.
+ const CF: u32 = 1 << 0;
+@@ -111,6 +135,12 @@ enum Op {
+     /// resumes at the same address. Only the jump that function writes
+     /// counts: two bytes, to the end of an instruction a `clwb` can be.
+     Replaced,
++    /// What [`patch_wait`] writes over a `monitorx` (or, `mwaitx`: true, an
++    /// `mwaitx`) where an instruction faulted: as [`Op::Replaced`], another
++    /// thread patched it after this one faulted on it.
++    Patched {
++        mwaitx: bool,
++    },
+ }
+ 
+ /// Where an `extrq` or `insertq` takes its field's length and index from.
+@@ -137,10 +167,25 @@ impl Op {
+             Op::Extrq { .. } => ("extrq", 1 << 7),
+             Op::Insertq { .. } => ("insertq", 1 << 8),
+             Op::Replaced => ("replaced clwb", 1 << 9),
++            Op::Patched { .. } => ("patched wait", 1 << 10),
++        }
++    }
++
++    /// The counter of [`KINDS`] its exceptions add to: `clzero`, `monitorx`,
++    /// `mwaitx` (a patched site's counting as its instruction's), the rest.
++    fn tally(self) -> usize {
++        match self {
++            Op::Clzero { .. } | Op::ZeroLoop { .. } => 0,
++            Op::Monitorx | Op::Patched { mwaitx: false } => 1,
++            Op::Mwaitx | Op::Patched { mwaitx: true } => 2,
++            _ => 3,
+         }
+     }
+ }
+ 
++/// The names of the counters [`Op::tally`] picks, for the log.
++const KINDS: [&str; 4] = ["clzero", "monitorx", "mwaitx", "other"];
++
+ /// What the bytes at an address are.
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ struct Decoded {
+@@ -227,11 +272,127 @@ fn classify(bytes: &[u8], ip: u64) -> Decoded {
+         {
+             Some(Op::Replaced)
+         }
++        // Neither faults: only a patch made after the fault puts them there.
++        _ if bytes.starts_with(&MONITORX_PATCHED) => Some(Op::Patched { mwaitx: false }),
++        _ if bytes.starts_with(&MWAITX_PATCHED) => Some(Op::Patched { mwaitx: true }),
+         _ => None,
+     };
+     Decoded { op, next, short }
+ }
+ 
++/// What [`patch_wait`] writes over `op`: the instruction's bytes and theirs.
++/// Only the plain 3-byte encodings are patched: the patch checks that the
++/// site holds them ([`splice`]), so a prefixed one is left to be emulated.
++///
++/// `mwaitx` waits for a store to the range `monitorx` armed, for its
++/// optional timer, or for any other event, and may also return at once for
++/// no reason at all; code that uses it checks its condition again after it
++/// returns, in a loop. So a `pause`, which returns at once and tells the
++/// processor this is a spin-wait loop, keeps the loop's meaning: it only
++/// spins instead of sleeping. `monitorx` only arms the range for `mwaitx`,
++/// which no longer looks at it, so it becomes a no-op. Both are what the
++/// emulation already did, without the exception.
++fn wait_patch(op: Op) -> Option<([u8; 3], [u8; 3])> {
++    match op {
++        Op::Monitorx => Some((MONITORX, MONITORX_PATCHED)),
++        Op::Mwaitx => Some((MWAITX, MWAITX_PATCHED)),
++        _ => None,
++    }
++}
++
++/// The naturally aligned span of 8 or 16 bytes that holds a patch, written
++/// with one compare-exchange so that a thread running the code sees the old
++/// bytes or the new, never a mix.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++struct Span {
++    /// The span's address.
++    at: u64,
++    /// 8 or 16.
++    width: usize,
++    /// Where the patch starts in it.
++    offset: usize,
++}
++
++/// The span for `len` bytes at `at`: the aligned 8 bytes that hold them, or
++/// else the aligned 16; None when they cross a 16-byte boundary (no one
++/// compare-exchange covers them). An aligned 16-byte span never crosses a
++/// page.
++fn span(at: u64, len: usize) -> Option<Span> {
++    [8, 16].into_iter().find_map(|width| {
++        let offset = (at % width as u64) as usize;
++        (offset + len <= width).then_some(Span {
++            at: at - offset as u64,
++            width,
++            offset,
++        })
++    })
++}
++
++/// What a span's bytes, `now` (little-endian, in the low `width` bytes),
++/// say of the patch from `old` to `new` at `offset`.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++enum Splice {
++    /// The old bytes are there: the span with the new ones in their place.
++    Write(u128),
++    /// The new bytes are already there.
++    Done,
++    /// Neither: the code is not what was decoded.
++    Changed,
++}
++
++fn splice(now: u128, offset: usize, old: &[u8], new: &[u8]) -> Splice {
++    let mut bytes = now.to_le_bytes();
++    let Some(here) = bytes.get_mut(offset..offset + new.len()) else {
++        return Splice::Changed;
++    };
++    if here == new {
++        Splice::Done
++    } else if here == old {
++        here.copy_from_slice(new);
++        Splice::Write(u128::from_le_bytes(bytes))
++    } else {
++        Splice::Changed
++    }
++}
++
++/// The wait sites [`patch_wait`] has tried, each with whether it was
++/// patched; a site is tried once. Lock-free: each slot holds a site's
++/// address shifted left by one, its low bit set when it was patched, or 0.
++struct Sites {
++    slots: [AtomicU64; SITES],
++}
++
++impl Sites {
++    const fn new() -> Sites {
++        Sites {
++            slots: [const { AtomicU64::new(0) }; SITES],
++        }
++    }
++
++    /// Whether the site at `at` was patched; None when it was never tried.
++    fn find(&self, at: u64) -> Option<bool> {
++        self.slots
++            .iter()
++            .map(|s| s.load(Relaxed))
++            .take_while(|&v| v != 0)
++            .find(|v| v >> 1 == at)
++            .map(|v| v & 1 == 1)
++    }
++
++    /// Remembers how the site at `at` went; false when every slot is taken.
++    fn put(&self, at: u64, patched: bool) -> bool {
++        let value = at << 1 | u64::from(patched);
++        self.slots
++            .iter()
++            .any(|s| s.compare_exchange(0, value, Relaxed, Relaxed).is_ok())
++    }
++
++    /// Whether no slot is left.
++    fn full(&self) -> bool {
++        self.slots.last().is_some_and(|s| s.load(Relaxed) != 0)
++    }
++}
++
+ /// What follows a `clzero`.
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ enum Tail {
+@@ -481,6 +642,20 @@ thread_local! {
+ /// Exceptions handled (diagnostics).
+ #[cfg(windows)]
+ static EMULATED: AtomicU64 = AtomicU64::new(0);
++/// Exceptions handled, by [`Op::tally`] (diagnostics).
++#[cfg(windows)]
++static BY_KIND: [AtomicU64; KINDS.len()] = [const { AtomicU64::new(0) }; KINDS.len()];
++/// `monitorx` and `mwaitx` are patched where they fault ([`configure`]).
++#[cfg(windows)]
++static PATCHING: AtomicBool = AtomicBool::new(false);
++/// The wait sites tried ([`patch_wait`]).
++#[cfg(windows)]
++static WAIT_SITES: Sites = Sites::new();
++/// Wait sites patched, and left to be emulated (diagnostics).
++#[cfg(windows)]
++static SITES_PATCHED: AtomicU64 = AtomicU64::new(0);
++#[cfg(windows)]
++static SITES_REFUSED: AtomicU64 = AtomicU64::new(0);
+ /// Questions to Windows about memory (diagnostics).
+ #[cfg(windows)]
+ static QUERIES: AtomicU64 = AtomicU64::new(0);
+@@ -490,10 +665,38 @@ static ZEROED: AtomicU64 = AtomicU64::new(0);
+ /// The kinds of [`Op`] logged once, by [`Op::kind`]'s bits.
+ #[cfg(windows)]
+ static LOGGED: AtomicU32 = AtomicU32::new(0);
+-/// A thread is replacing a `clwb` (see [`jump_over`]).
++/// A thread is replacing a `clwb` (see [`jump_over`]), patching a wait
++/// ([`patch_wait`]) or an `insertq` ([`insertq_thunk`]).
+ #[cfg(windows)]
+ static REPLACING: AtomicBool = AtomicBool::new(false);
+ 
++/// Decides, once and before any title code runs, whether `monitorx` and
++/// `mwaitx` are patched where they fault: when the host lacks them (on one
++/// that has them they never fault) and [`PATCH_WAITS`] is not off.
++#[cfg(windows)]
++pub(crate) fn configure() {
++    insertq_thunk::configure();
++    use std::arch::x86_64::__cpuid;
++    // CPUID 8000_0001h ECX bit 29: MONITORX and MWAITX; the extended leaf is
++    // read only when the processor says it has it.
++    let has_monitorx =
++        __cpuid(0x8000_0000).eax >= 0x8000_0001 && __cpuid(0x8000_0001).ecx & 1 << 29 != 0;
++    if has_monitorx {
++        return;
++    }
++    let on = std::env::var_os(PATCH_WAITS).is_none() || larp_core::switch::on(PATCH_WAITS);
++    PATCHING.store(on, Relaxed);
++    if on {
++        tracing::info!(
++            "console instructions: monitorx/mwaitx patched in place where they fault ({PATCH_WAITS}=0 emulates them each time)"
++        );
++    } else {
++        tracing::info!(
++            "console instructions: monitorx/mwaitx emulated each time ({PATCH_WAITS}=0)"
++        );
++    }
++}
++
+ /// Does the work of the instruction at `ctx.Rip` if it is one the console's
+ /// processor has and this one may lack. Returns -1
+ /// (`EXCEPTION_CONTINUE_EXECUTION`) when it did, `ctx` then holding the
+@@ -517,7 +720,22 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
+         unsafe { std::ptr::copy_nonoverlapping(rip as *const u8, bytes.as_mut_ptr(), WINDOW) };
+         decoded = classify(&bytes, rip);
+     }
+-    let Some(op) = decoded.op else { return 0 };
++    let Some(op) = decoded.op else {
++        // An `insertq` this thread faulted on became a call meanwhile: run it.
++        if insertq_thunk::resumes(rip) {
++            return -1;
++        }
++        // Bytes read while another thread patched them may be a mix of old
++        // and new: resume at the same address, to fault again on the old
++        // instruction or run the new one.
++        let replacing = REPLACING.load(std::sync::atomic::Ordering::Acquire);
++        // The site is remembered before `REPLACING` clears, so a patch that
++        // finished after the bytes were read still shows here.
++        if retry_undecoded(PATCHING.load(Relaxed), replacing, WAIT_SITES.find(rip)) {
++            return -1;
++        }
++        return 0;
++    };
+     // SAFETY: forwarded from the caller.
+     if !unsafe { apply(ctx, op, decoded.next) } {
+         return 0;
+@@ -529,11 +747,21 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
+             "console instruction: emulating {name}"
+         );
+     }
++    if let Some(kind) = BY_KIND.get(op.tally()) {
++        kind.fetch_add(1, Relaxed);
++    }
+     let count = EMULATED.fetch_add(1, Relaxed) + 1;
+     if count >= REPORT_FROM && count.is_power_of_two() {
+         let (thunk_aligned, thunk_unaligned) = clzero_thunk_stats();
++        let kind = |i: usize| BY_KIND.get(i).map_or(0, |k| k.load(Relaxed));
+         tracing::debug!(
+             emulated = count,
++            clzero = kind(0),
++            monitorx = kind(1),
++            mwaitx = kind(2),
++            other = kind(3),
++            wait_sites_patched = SITES_PATCHED.load(Relaxed),
++            wait_sites_refused = SITES_REFUSED.load(Relaxed),
+             memory_queries = QUERIES.load(Relaxed),
+             zeroed_mib = ZEROED.load(Relaxed) >> 20,
+             thunk_aligned,
+@@ -544,6 +772,13 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
+     -1
+ }
+ 
++/// Whether an instruction that did not decode should be run again rather
++/// than left to crash: while patching is on, when a patch is under way or
++/// the site was patched (its bytes may have been read mid-patch).
++fn retry_undecoded(patching: bool, replacing: bool, site: Option<bool>) -> bool {
++    patching && (replacing || site == Some(true))
++}
++
+ /// Does `op`'s work on `ctx`, `next` the address after it. False when it
+ /// cannot be done (memory that may not be written), `ctx` then unchanged.
+ ///
+@@ -592,8 +827,14 @@ unsafe fn apply(ctx: &mut CONTEXT, op: Op, next: u64) -> bool {
+             let Some(r) = gpr(ctx, reg) else { return false };
+             *r = u64::from(processor);
+         }
+-        Op::Monitorx => {}
+-        Op::Mwaitx => std::hint::spin_loop(),
++        Op::Monitorx | Op::Mwaitx => {
++            // SAFETY: the instruction's bytes, which the processor fetched.
++            unsafe { patch_wait(ctx.Rip, op) };
++            // This time it is done here, as before: the patch's work.
++            if op == Op::Mwaitx {
++                std::hint::spin_loop();
++            }
++        }
+         Op::Clwb { plain } => {
+             let len = next.saturating_sub(ctx.Rip) as usize;
+             // SAFETY: the instruction's bytes, which the processor fetched.
+@@ -626,6 +867,10 @@ unsafe fn apply(ctx: &mut CONTEXT, op: Op, next: u64) -> bool {
+             };
+         }
+         Op::Insertq { dst, src, field } => {
++            if let Field::Immediate { len, index } = field {
++                // SAFETY: the instruction the processor ran, ending at `next`.
++                unsafe { insertq_thunk::patch(ctx.Rip, next, dst, src, len, index) };
++            }
+             // SAFETY: as above.
+             let xmm = unsafe { &mut ctx.Anonymous.FltSave.XmmRegisters };
+             let Some(&s) = xmm.get(src) else { return false };
+@@ -642,11 +887,138 @@ unsafe fn apply(ctx: &mut CONTEXT, op: Op, next: u64) -> bool {
+             };
+         }
+         Op::Replaced => return true,
++        // Resumes where it faulted, to run what is there now.
++        Op::Patched { .. } => return PATCHING.load(Relaxed),
+     }
+     ctx.Rip = next;
+     true
+ }
+ 
++/// Patches the `monitorx` or `mwaitx` at `at` in place ([`wait_patch`]), so
++/// that the title's spin loop no longer faults at every turn. Tried once per
++/// site, and only in a code section of a title image; where anything fails
++/// (a span no compare-exchange covers, protection that cannot be changed,
++/// bytes that are not the instruction's), the site is remembered and its
++/// instruction is emulated at every execution, as without the patch.
++///
++/// Atomic as [`jump_over`]'s replacement: the bytes change with one
++/// compare-exchange of their aligned 8 or 16 bytes ([`span`]), so a thread
++/// running the code sees the old instruction or the new one; one that
++/// faulted on the old finds the new ([`Op::Patched`]) and resumes at the
++/// same address. One thread patches at a time, so that each gives the page
++/// back the protection it found.
++///
++/// # Safety
++/// `at` is the address of code of the process.
++#[cfg(windows)]
++unsafe fn patch_wait(at: u64, op: Op) {
++    if !PATCHING.load(Relaxed) || WAIT_SITES.find(at).is_some() || WAIT_SITES.full() {
++        return;
++    }
++    let Some((old, new)) = wait_patch(op) else {
++        return;
++    };
++    if REPLACING.swap(true, std::sync::atomic::Ordering::Acquire) {
++        return;
++    }
++    // Another thread may have tried the site meanwhile; sites are
++    // remembered only by the thread that patches.
++    if WAIT_SITES.find(at).is_none() {
++        let tried = match span(at, new.len()) {
++            None => Err("crosses a 16-byte boundary"),
++            Some(span) => match crate::threads::in_title_code(at as usize, new.len() as u32) {
++                // The list of images is in use: another time.
++                None => Ok(false),
++                Some(false) => Err("outside the title's code"),
++                // SAFETY: forwarded from the caller; the span holds the
++                // site's bytes, in a title's code.
++                Some(true) => unsafe { exchange(span, &old, &new) }.map(|()| true),
++            },
++        };
++        match tried {
++            Ok(false) => {}
++            Ok(true) => {
++                WAIT_SITES.put(at, true);
++                SITES_PATCHED.fetch_add(1, Relaxed);
++                let name = op.kind().0;
++                tracing::debug!(
++                    at = format_args!("{at:#x}"),
++                    "console instruction: patched {name} in place"
++                );
++            }
++            Err(why) => {
++                WAIT_SITES.put(at, false);
++                SITES_REFUSED.fetch_add(1, Relaxed);
++                tracing::debug!(
++                    at = format_args!("{at:#x}"),
++                    "console instruction: wait left to emulation: {why}"
++                );
++            }
++        }
++    }
++    REPLACING.store(false, std::sync::atomic::Ordering::Release);
++}
++
++/// Writes `new` over `old` in `span` with one compare-exchange, the span
++/// made writable meanwhile and given its protection back. Ok when the new
++/// bytes are there after it.
++///
++/// # Safety
++/// `span` lies in code of the process.
++#[cfg(windows)]
++unsafe fn exchange(span: Span, old: &[u8], new: &[u8]) -> Result<(), &'static str> {
++    use std::sync::atomic::Ordering::SeqCst;
++    if span.width == 16 && !std::arch::is_x86_feature_detected!("cmpxchg16b") {
++        return Err("no 16-byte compare-exchange");
++    }
++    let word = span.at as *mut u8;
++    let mut was = 0;
++    // SAFETY: the span is code of the process (whole pages are protected).
++    if unsafe { VirtualProtect(word.cast(), span.width, PAGE_EXECUTE_READWRITE, &mut was) } == 0 {
++        return Err("its protection cannot be changed");
++    }
++    // One compare-exchange of the span: the bytes found there (`now` when
++    // it wrote `next`). A span of 8 is the low 8 bytes of the value.
++    let swap = |now: u128, next: u128| -> u128 {
++        if span.width == 8 {
++            // SAFETY: the span is aligned, mapped and now writable.
++            let cell = unsafe { AtomicU64::from_ptr(word.cast()) };
++            let found = cell.compare_exchange(now as u64, next as u64, SeqCst, SeqCst);
++            u128::from(found.unwrap_or_else(|found| found))
++        } else {
++            // SAFETY: as above, aligned to 16.
++            unsafe { std::arch::x86_64::cmpxchg16b(word.cast(), now, next, SeqCst, SeqCst) }
++        }
++    };
++    // Exchanging 0 for 0 reads the span whole. Code does not change under
++    // the patch, but a span of it might be patched by someone else: a few
++    // turns, then the site is left alone.
++    let mut now = swap(0, 0);
++    let mut done = Err("its bytes kept changing");
++    for _ in 0..4 {
++        match splice(now, span.offset, old, new) {
++            Splice::Done => done = Ok(()),
++            Splice::Changed => done = Err("its bytes are not the instruction's"),
++            Splice::Write(next) => {
++                let found = swap(now, next);
++                if found != now {
++                    now = found;
++                    continue;
++                }
++                done = Ok(());
++            }
++        }
++        break;
++    }
++    // SAFETY: gives back the protection found; the bytes the processor may
++    // have fetched before the change are dropped.
++    unsafe {
++        VirtualProtect(word.cast(), span.width, was, &mut was);
++        FlushInstructionCache(GetCurrentProcess(), word.cast(), span.width);
++    }
++    done
++}
++
+ /// The zeroing loop at `ctx.Rip`, `end` the address after its `jb`: runs
+ /// it to its end, region by region, or until a line that may not be written
+ /// or [`ZERO_BUDGET`]; then `Rip` stays at the `clzero` and the loop goes on
+@@ -1369,3 +1741,174 @@ mod clzero_patch_tests {
+         unsafe { VirtualFree(page as _, 0, MEM_RELEASE) };
+     }
+ }
++
++#[cfg(test)]
++mod wait_patch_tests {
++    use super::{
++        MONITORX, MONITORX_PATCHED, MWAITX, MWAITX_PATCHED, Op, SITES, Sites, Span, Splice,
++        classify, retry_undecoded, span, splice, wait_patch,
++    };
++
++    /// A span's bytes as the value [`splice`] takes.
++    fn value(bytes: [u8; 16]) -> u128 {
++        u128::from_le_bytes(bytes)
++    }
++
++    #[test]
++    fn the_wait_instructions_and_their_patches_are_told_apart() {
++        let op = |bytes: &[u8]| classify(bytes, 0x1000).op;
++        assert_eq!(op(&MONITORX), Some(Op::Monitorx));
++        assert_eq!(op(&MWAITX), Some(Op::Mwaitx));
++        assert_eq!(op(&MONITORX_PATCHED), Some(Op::Patched { mwaitx: false }));
++        assert_eq!(op(&MWAITX_PATCHED), Some(Op::Patched { mwaitx: true }));
++        // A lone `pause` or another nop is nothing of ours.
++        assert_eq!(op(&[0xf3, 0x90, 0xc3]), None);
++        assert_eq!(op(&[0x0f, 0x1f, 0x40, 0x00]), None);
++        // Patches are as long as what they replace.
++        assert_eq!(classify(&MONITORX, 0x1000).next, 0x1003);
++        assert_eq!(classify(&MWAITX, 0x1000).next, 0x1003);
++    }
++
++    #[test]
++    fn only_the_wait_instructions_are_patched() {
++        assert_eq!(wait_patch(Op::Monitorx), Some((MONITORX, MONITORX_PATCHED)));
++        assert_eq!(wait_patch(Op::Mwaitx), Some((MWAITX, MWAITX_PATCHED)));
++        assert_eq!(wait_patch(Op::Rdpru), None);
++        assert_eq!(wait_patch(Op::Patched { mwaitx: true }), None);
++    }
++
++    #[test]
++    fn a_patch_inside_an_aligned_8_bytes_takes_those() {
++        for (at, offset) in [(0x1000, 0), (0x1003, 3), (0x1005, 5), (0x100d, 5)] {
++            assert_eq!(
++                span(at, 3),
++                Some(Span {
++                    at: at - offset as u64,
++                    width: 8,
++                    offset
++                }),
++                "{at:#x}"
++            );
++        }
++    }
++
++    #[test]
++    fn a_patch_across_8_bytes_takes_the_aligned_16() {
++        assert_eq!(
++            span(0x1006, 3),
++            Some(Span {
++                at: 0x1000,
++                width: 16,
++                offset: 6
++            })
++        );
++        assert_eq!(
++            span(0x100f - 2, 3),
++            Some(Span {
++                at: 0x1008,
++                width: 8,
++                offset: 5
++            })
++        );
++        assert_eq!(
++            span(0x1007, 3),
++            Some(Span {
++                at: 0x1000,
++                width: 16,
++                offset: 7
++            })
++        );
++    }
++
++    #[test]
++    fn a_patch_across_16_bytes_or_a_page_is_refused() {
++        assert_eq!(span(0x100e, 3), None);
++        assert_eq!(span(0x100f, 3), None);
++        // The last bytes of a page: a 16-byte boundary too.
++        assert_eq!(span(0x1ffe, 3), None);
++        assert_eq!(span(0x1ffd, 3).map(|s| s.at + s.width as u64), Some(0x2000));
++    }
++
++    #[test]
++    fn the_old_bytes_are_replaced_and_the_rest_kept() {
++        let mut bytes: [u8; 16] = std::array::from_fn(|i| i as u8 + 1);
++        bytes[7..10].copy_from_slice(&MWAITX);
++        let mut want = bytes;
++        want[7..10].copy_from_slice(&MWAITX_PATCHED);
++        assert_eq!(
++            splice(value(bytes), 7, &MWAITX, &MWAITX_PATCHED),
++            Splice::Write(value(want))
++        );
++    }
++
++    #[test]
++    fn an_8_byte_span_keeps_its_high_bytes_clear() {
++        let mut bytes = [0xccu8; 16];
++        bytes[8..].fill(0);
++        bytes[2..5].copy_from_slice(&MONITORX);
++        let Splice::Write(next) = splice(value(bytes), 2, &MONITORX, &MONITORX_PATCHED) else {
++            panic!("not written");
++        };
++        assert_eq!(next >> 64, 0);
++        assert_eq!(&next.to_le_bytes()[2..5], &MONITORX_PATCHED);
++        assert_eq!(&next.to_le_bytes()[..2], &[0xcc, 0xcc]);
++    }
++
++    #[test]
++    fn a_patched_site_is_found_patched() {
++        let mut bytes = [0x90u8; 16];
++        bytes[4..7].copy_from_slice(&MWAITX_PATCHED);
++        assert_eq!(
++            splice(value(bytes), 4, &MWAITX, &MWAITX_PATCHED),
++            Splice::Done
++        );
++    }
++
++    #[test]
++    fn other_bytes_are_left_alone() {
++        let mut bytes = [0x90u8; 16];
++        // A prefixed `monitorx` (address size): not the plain encoding.
++        bytes[4..8].copy_from_slice(&[0x67, 0x0f, 0x01, 0xfa]);
++        assert_eq!(
++            splice(value(bytes), 4, &MONITORX, &MONITORX_PATCHED),
++            Splice::Changed
++        );
++        // A patch that would run past the span.
++        assert_eq!(splice(0, 14, &MWAITX, &MWAITX_PATCHED), Splice::Changed);
++    }
++
++    #[test]
++    fn sites_are_remembered_with_how_they_went() {
++        let sites = Sites::new();
++        assert_eq!(sites.find(0x7ff6_1234_5678), None);
++        assert!(sites.put(0x7ff6_1234_5678, true));
++        assert!(sites.put(0x7ff6_1234_9000, false));
++        assert_eq!(sites.find(0x7ff6_1234_5678), Some(true));
++        assert_eq!(sites.find(0x7ff6_1234_9000), Some(false));
++        assert_eq!(sites.find(0x7ff6_1234_5679), None);
++        assert!(!sites.full());
++    }
++
++    #[test]
++    fn sites_stop_being_taken_when_full() {
++        let sites = Sites::new();
++        for i in 0..SITES as u64 {
++            assert!(sites.put(0x1000 + i, i % 2 == 0));
++        }
++        assert!(sites.full());
++        assert!(!sites.put(0x9000, true));
++        assert_eq!(sites.find(0x1000 + SITES as u64 - 1), Some(false));
++        assert_eq!(sites.find(0x9000), None);
++    }
++
++    #[test]
++    fn undecoded_bytes_retry_when_their_patch_finished_after_the_read() {
++        // Mid-patch, or patched since the bytes were read: run it again.
++        assert!(retry_undecoded(true, true, None));
++        assert!(retry_undecoded(true, false, Some(true)));
++        // Refused, never tried, or patching off: an undecodable instruction.
++        assert!(!retry_undecoded(true, false, Some(false)));
++        assert!(!retry_undecoded(true, false, None));
++        assert!(!retry_undecoded(false, true, Some(true)));
++    }
++}
+diff --git a/crates/larp-loader/src/console_insn/insertq_thunk.rs b/crates/larp-loader/src/console_insn/insertq_thunk.rs
+new file mode 100644
+index 0000000..b1723a9
+--- /dev/null
++++ b/crates/larp-loader/src/console_insn/insertq_thunk.rs
+@@ -0,0 +1,951 @@
++//! `insertq` done natively: where it first faults, the instruction becomes a
++//! call to a thunk of SSE2 code that does its work, so it no longer raises
++//! an exception at every execution.
++//!
++//! The title runs `insertq` (SSE4a, the console's processor has it) in code
++//! that runs every frame: on a host without SSE4a each execution was an
++//! illegal-instruction exception, thousands a second, each microseconds
++//! long. The immediate form is 6 or 7 bytes, so a 5-byte `call rel32` and a
++//! NOP fit in its own bytes: no other instruction changes, and nothing can
++//! jump into the middle of the replacement that could not before.
++//!
++//! A site is patched where it faults, never found by scanning: the fault's
++//! address is an instruction the processor ran, where a scan would have to
++//! trust bytes or unwind data to find instruction starts (the title's
++//! `.pdata` does not cover all of its `insertq`s). The bytes change in one
++//! compare-exchange of the aligned 8 or 16 bytes holding them, so another
++//! thread running the code sees the old instruction or the call, never a
++//! mix; a thread that faulted on the old one and then reads the call resumes
++//! at the same address ([`resumes`]). A site whose bytes no compare-exchange
++//! covers, or anything else that fails, stays emulated, as before.
++//!
++//! Each thunk is a function with unwind data ([`Layout`]), so a stack walk
++//! (an exception, a profiler, a crash report) inside one finds the title's
++//! frame. `LARP_PATCH_INSERTQ=0` emulates every execution instead.
++
++/// The switch that turns the patch off.
++const SWITCH: &str = "LARP_PATCH_INSERTQ";
++
++/// Bytes of a thunk page one thunk, its constant and its unwind data take.
++const SLOT: usize = 128;
++
++/// Sites remembered (patched or refused); past this, sites stay emulated.
++const SITES: usize = 64;
++
++/// The prolog: `lea rsp, [rsp - 16]`, which moves the stack pointer
++/// without touching the flags.
++const PROLOG: [u8; 5] = [0x48, 0x8D, 0x64, 0x24, 0xF0];
++/// `lea rsp, [rsp + 16]`.
++const EPILOG: [u8; 5] = [0x48, 0x8D, 0x64, 0x24, 0x10];
++
++/// Where a thunk's parts sit in its slot, from the slot's start (aligned to
++/// 16, as the constant must be for `pand`). The slot ends with room for its
++/// two RUNTIME_FUNCTION entries, written when it is placed.
++#[derive(Debug, Clone, PartialEq, Eq)]
++struct Layout {
++    /// The slot's bytes: code, constant, unwind data.
++    bytes: Vec<u8>,
++    /// The `ret`, the last byte of code: the first function ends there, a
++    /// second (no unwind codes: the return address is at the stack pointer
++    /// again) covers it.
++    ret: usize,
++    /// The unwind data of the code before `ret` (16 bytes allocated by its
++    /// 5-byte prolog), and of the `ret`.
++    unwind: usize,
++    unwind_ret: usize,
++    /// The two 12-byte RUNTIME_FUNCTION entries.
++    functions: usize,
++}
++
++/// The slot of the thunk for `insertq xmm<dst>, xmm<src>, len, index`:
++/// called in place of it, it leaves `dst` as [`super::insertq`] and the
++/// emulator do (the field replaced, the high quadword zeroed) and every
++/// other register and the flags as they were. Its scratch XMM register is
++/// kept in the 16 bytes its prolog takes off the stack. None for a field
++/// that runs past bit 63 (the emulator drops its high bits; such sites stay
++/// emulated).
++fn layout(dst: usize, src: usize, len: u8, index: u8) -> Option<Layout> {
++    let len = match len & 63 {
++        0 => 64u32,
++        n => u32::from(n),
++    };
++    let index = u32::from(index & 63);
++    if dst > 15 || src > 15 || len + index > 64 {
++        return None;
++    }
++    let scratch = (0..16u8).find(|&r| usize::from(r) != dst && usize::from(r) != src)?;
++    let (d, s, from) = (dst as u8, scratch, src as u8);
++    // `prefix [REX] 0F op ModRM`, with `reg` in ModRM.reg and `rm` in ModRM.rm.
++    let sse = |code: &mut Vec<u8>, prefix: u8, op: u8, reg: u8, rm: u8, mode: u8| {
++        code.push(prefix);
++        let rex = 0x40 | (reg >> 3) << 2 | rm >> 3;
++        if rex != 0x40 {
++            code.push(rex);
++        }
++        code.extend_from_slice(&[0x0F, op, mode | (reg & 7) << 3 | (rm & 7)]);
++    };
++    let mut code = Vec::with_capacity(SLOT);
++    code.extend_from_slice(&PROLOG);
++    // movdqu [rsp], xmm<s>
++    sse(&mut code, 0xF3, 0x7F, s, 4, 0x00);
++    code.push(0x24);
++    // xmm<s> = src's low `len` bits at `index`, nothing else:
++    // movdqa xmm<s>, xmm<src>; psllq xmm<s>, 64 - len; psrlq xmm<s>, 64 - len - index; movq xmm<s>, xmm<s>
++    sse(&mut code, 0x66, 0x6F, s, from, 0xC0);
++    sse(&mut code, 0x66, 0x73, 6, s, 0xC0);
++    code.push((64 - len) as u8);
++    sse(&mut code, 0x66, 0x73, 2, s, 0xC0);
++    code.push((64 - len - index) as u8);
++    sse(&mut code, 0xF3, 0x7E, s, s, 0xC0);
++    // pand xmm<dst>, [rip + keep]; por xmm<dst>, xmm<s>
++    sse(&mut code, 0x66, 0xDB, d, 5, 0x00);
++    let keep_disp = code.len();
++    code.extend_from_slice(&[0; 4]);
++    sse(&mut code, 0x66, 0xEB, d, s, 0xC0);
++    // movdqu xmm<s>, [rsp]
++    sse(&mut code, 0xF3, 0x6F, s, 4, 0x00);
++    code.push(0x24);
++    code.extend_from_slice(&EPILOG);
++    let ret = code.len();
++    code.push(0xC3);
++    // keep: the bits of dst outside the field; its high quadword is cleared.
++    code.resize(code.len().next_multiple_of(16), 0xCC);
++    let keep = code.len();
++    let field = if len == 64 {
++        u64::MAX
++    } else {
++        ((1u64 << len) - 1) << index
++    };
++    code.extend_from_slice(&(!field).to_le_bytes());
++    code.extend_from_slice(&0u64.to_le_bytes());
++    let disp = (keep - (keep_disp + 4)) as i32;
++    code[keep_disp..keep_disp + 4].copy_from_slice(&disp.to_le_bytes());
++    // UNWIND_INFO, version 1: the prolog allocates 16 bytes (UWOP_ALLOC_SMALL,
++    // (16 - 8) / 8 = 1, at the prolog's end); the codes are padded to an even count.
++    let unwind = code.len();
++    code.extend_from_slice(&[
++        0x01,
++        PROLOG.len() as u8,
++        1,
++        0,
++        PROLOG.len() as u8,
++        0x12,
++        0,
++        0,
++    ]);
++    // The ret's: nothing to undo.
++    let unwind_ret = code.len();
++    code.extend_from_slice(&[0x01, 0, 0, 0]);
++    let functions = code.len();
++    (functions + 2 * 12 <= SLOT).then_some(Layout {
++        bytes: code,
++        ret,
++        unwind,
++        unwind_ret,
++        functions,
++    })
++}
++
++/// The bytes a site of `n` bytes becomes: `call rel32` to the thunk, then a
++/// NOP over the rest, where the thunk returns.
++fn site_bytes(rel: i32, n: usize) -> Option<[u8; 8]> {
++    let mut new = [0u8; 8];
++    new[0] = 0xE8;
++    new[1..5].copy_from_slice(&rel.to_le_bytes());
++    match n {
++        6 => new[5] = 0x90,
++        7 => new[5..7].copy_from_slice(&[0x66, 0x90]),
++        _ => return None,
++    }
++    Some(new)
++}
++
++/// The naturally aligned 8 or 16 bytes holding `n` bytes at `at`: `(start,
++/// width)`. None when they cross a 16-byte boundary.
++fn span(at: u64, n: usize) -> Option<(u64, usize)> {
++    [8usize, 16].into_iter().find_map(|width| {
++        let start = at & !(width as u64 - 1);
++        (at + n as u64 <= start + width as u64).then_some((start, width))
++    })
++}
++
++#[cfg(windows)]
++pub(super) use host::{configure, patch, resumes};
++
++#[cfg(windows)]
++mod host {
++    use super::{Layout, SITES, SLOT, SWITCH, layout, site_bytes, span};
++    use std::sync::atomic::{
++        AtomicBool, AtomicU64,
++        Ordering::{Acquire, Relaxed, Release},
++    };
++    use windows_sys::Win32::System::Diagnostics::Debug::{
++        FlushInstructionCache, IMAGE_RUNTIME_FUNCTION_ENTRY, IMAGE_RUNTIME_FUNCTION_ENTRY_0,
++        RtlAddFunctionTable,
++    };
++    use windows_sys::Win32::System::Memory::{
++        MEM_IMAGE, MEM_RELEASE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ,
++        PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, VirtualFree, VirtualProtect, VirtualQuery,
++    };
++    use windows_sys::Win32::System::Threading::GetCurrentProcess;
++
++    /// Current thunk page and the bytes taken from it (mutated only while
++    /// `REPLACING` is held).
++    pub(super) struct Pool {
++        pub(super) page: AtomicU64,
++        pub(super) used: AtomicU64,
++    }
++
++    impl Pool {
++        pub(super) const fn new() -> Self {
++            Self {
++                page: AtomicU64::new(0),
++                used: AtomicU64::new(0),
++            }
++        }
++
++        /// Writes `slot` into a thunk page within `rel32` reach of `at`, and
++        /// registers its two functions' unwind data. Returns the thunk's address.
++        ///
++        /// # Safety
++        /// The caller serializes mutations to this pool (e.g. holds `REPLACING`).
++        pub(super) unsafe fn place(&self, at: u64, slot: &Layout) -> Result<u64, &'static str> {
++            let reach = |page: u64| page.abs_diff(at) < (1u64 << 31) - 4096;
++            let mut page = self.page.load(Relaxed);
++            let mut used = self.used.load(Relaxed) as usize;
++            let fresh_page = page == 0 || !reach(page) || used + SLOT > 4096;
++            if fresh_page {
++                let fresh = crate::tls::near_block(at as usize & !0xFFFF, 0x1_0000, 4096)
++                    .map_err(|_| "no free page near it")?;
++                page = fresh as u64;
++                used = 0;
++            }
++            let thunk = page + used as u64;
++            let rva = |offset: usize| (thunk - page) as u32 + offset as u32;
++            let entry = |begin: usize, end: usize, unwind: usize| IMAGE_RUNTIME_FUNCTION_ENTRY {
++                BeginAddress: rva(begin),
++                EndAddress: rva(end),
++                Anonymous: IMAGE_RUNTIME_FUNCTION_ENTRY_0 {
++                    UnwindInfoAddress: rva(unwind),
++                },
++            };
++            let table = [
++                entry(0, slot.ret, slot.unwind),
++                entry(slot.ret, slot.ret + 1, slot.unwind_ret),
++            ];
++            // The entries live in the slot, as long as the code they describe
++            // (the page is never freed: the title calls into it to the end).
++            let functions = (thunk + slot.functions as u64) as *mut IMAGE_RUNTIME_FUNCTION_ENTRY;
++            let mut was = 0;
++            // SAFETY: our page; the slot from `used` on is unused, and
++            // `functions` is 4-aligned within it. Existing pages already hold
++            // live thunks that other threads may be executing, so keep execute
++            // permission while writing (`PAGE_EXECUTE_READWRITE`); fresh pages
++            // from `near_block` are already `PAGE_READWRITE` and unreachable.
++            unsafe {
++                if !fresh_page
++                    && VirtualProtect(page as _, 4096, PAGE_EXECUTE_READWRITE, &mut was) == 0
++                {
++                    return Err("its thunk page cannot be written");
++                }
++                std::ptr::copy_nonoverlapping(
++                    slot.bytes.as_ptr(),
++                    thunk as *mut u8,
++                    slot.bytes.len(),
++                );
++                std::ptr::copy_nonoverlapping(table.as_ptr(), functions, 2);
++                if VirtualProtect(page as _, 4096, PAGE_EXECUTE_READ, &mut was) == 0 && fresh_page {
++                    VirtualFree(page as _, 0, MEM_RELEASE);
++                    return Err("its thunk page cannot be made executable");
++                }
++                FlushInstructionCache(GetCurrentProcess(), thunk as _, SLOT);
++            }
++            if fresh_page {
++                self.page.store(page, Relaxed);
++            }
++            self.used.store((used + SLOT) as u64, Relaxed);
++            // SAFETY: the entries stay in the page, which holds their code.
++            if !unsafe { RtlAddFunctionTable(functions, 2, page) } {
++                return Err("its unwind data was refused");
++            }
++            Ok(thunk)
++        }
++    }
++
++    pub(super) struct State<'a> {
++        pub(super) pool: &'a Pool,
++        pub(super) tried: &'a [AtomicU64],
++    }
++
++    /// Whether sites are patched (read once, before the title runs).
++    static ON: AtomicBool = AtomicBool::new(false);
++    /// Sites tried: the address shifted left by one, the low bit set when
++    /// its bytes are (being) replaced by the call; 0 when free.
++    static TRIED: [AtomicU64; SITES] = [const { AtomicU64::new(0) }; SITES];
++    /// The thunk page in use, and the bytes of it taken (only the thread
++    /// holding `REPLACING` touches them).
++    static POOL: Pool = Pool::new();
++
++    /// Reads [`SWITCH`] once: on unless it says off.
++    pub(in super::super) fn configure() {
++        let on = std::env::var_os(SWITCH).is_none() || larp_core::switch::on(SWITCH);
++        ON.store(on, Relaxed);
++    }
++
++    pub(super) fn tried_in(table: &[AtomicU64], at: u64) -> Option<bool> {
++        if at == 0 {
++            return None;
++        }
++        table
++            .iter()
++            .map(|s| s.load(Acquire))
++            .find(|&v| v != 0 && v >> 1 == at)
++            .map(|v| v & 1 == 1)
++    }
++
++    pub(super) fn has_free_slot_in(table: &[AtomicU64]) -> bool {
++        table.iter().any(|s| s.load(Acquire) == 0)
++    }
++
++    /// Records `at`'s outcome, updating an existing entry in place so a
++    /// rolled-back site never claims a second slot. Caller holds `REPLACING`.
++    pub(super) fn remember_in(table: &[AtomicU64], at: u64, patched: bool) -> bool {
++        if at == 0 {
++            return false;
++        }
++        let value = at << 1 | u64::from(patched);
++        let mut free: Option<&AtomicU64> = None;
++        for slot in table {
++            let cur = slot.load(Acquire);
++            if cur == 0 {
++                if free.is_none() {
++                    free = Some(slot);
++                }
++            } else if cur >> 1 == at {
++                slot.store(value, Release);
++                return true;
++            }
++        }
++        let Some(slot) = free else {
++            return false;
++        };
++        slot.store(value, Release);
++        true
++    }
++
++    pub(super) fn forget_patch_in(table: &[AtomicU64], at: u64) {
++        if at == 0 {
++            return;
++        }
++        for s in table {
++            let _ = s.compare_exchange(at << 1 | 1, at << 1, Release, Relaxed);
++        }
++    }
++
++    /// Whether the undecodable instruction at `at` is a site this module
++    /// patched: a thread that faulted on its `insertq` and read the bytes
++    /// after they changed runs the call by resuming there.
++    pub(in super::super) fn resumes(at: u64) -> bool {
++        ON.load(Relaxed) && tried_in(&TRIED, at) == Some(true)
++    }
++
++    /// Replaces the `insertq xmm<dst>, xmm<src>, len, index` at `at`, ending
++    /// at `next`, with a call to its thunk ([`layout`]). Tried once per site.
++    ///
++    /// # Safety
++    /// `at` is the address of an instruction the processor ran, `next` the
++    /// address after it.
++    pub(in super::super) unsafe fn patch(
++        at: u64,
++        next: u64,
++        dst: usize,
++        src: usize,
++        len: u8,
++        index: u8,
++    ) {
++        if !ON.load(Relaxed) || tried_in(&TRIED, at).is_some() || !has_free_slot_in(&TRIED) {
++            return;
++        }
++        if super::super::REPLACING.swap(true, Acquire) {
++            return;
++        }
++        if tried_in(&TRIED, at).is_none() && has_free_slot_in(&TRIED) {
++            let state = State {
++                pool: &POOL,
++                tried: &TRIED,
++            };
++            // SAFETY: forwarded from the caller; this thread holds `REPLACING`.
++            match unsafe { replace_with(&state, at, next, dst, src, len, index) } {
++                Ok(()) => tracing::debug!(
++                    at = format_args!("{at:#x}"),
++                    "console instruction: insertq calls a native thunk"
++                ),
++                Err(why) => {
++                    remember_in(&TRIED, at, false);
++                    tracing::debug!(
++                        at = format_args!("{at:#x}"),
++                        "console instruction: insertq left to emulation: {why}"
++                    );
++                }
++            }
++        }
++        super::super::REPLACING.store(false, Release);
++    }
++
++    /// [`patch`]'s work against explicit pool/table state, `REPLACING` held.
++    pub(super) unsafe fn replace_with(
++        state: &State<'_>,
++        at: u64,
++        next: u64,
++        dst: usize,
++        src: usize,
++        len: u8,
++        index: u8,
++    ) -> Result<(), &'static str> {
++        let n = next.wrapping_sub(at) as usize;
++        if !matches!(n, 6 | 7) {
++            return Err("not 6 or 7 bytes");
++        }
++        let (start, width) = span(at, n).ok_or("its bytes cross a 16-byte boundary")?;
++        if width == 16 && !std::arch::is_x86_feature_detected!("cmpxchg16b") {
++            return Err("no 16-byte compare-exchange");
++        }
++        if !in_image_code(at) {
++            return Err("not code of a mapped image");
++        }
++        let slot = layout(dst, src, len, index).ok_or("a field past bit 63")?;
++        if !has_free_slot_in(state.tried) {
++            return Err("no slot left to remember it");
++        }
++        // SAFETY: this thread holds `REPLACING`.
++        let thunk = unsafe { state.pool.place(at, &slot) }?;
++        let rel =
++            i32::try_from(thunk as i64 - (at as i64 + 5)).map_err(|_| "its thunk out of reach")?;
++        let new = site_bytes(rel, n).ok_or("not 6 or 7 bytes")?;
++        let mut old = [0u8; 8];
++        // SAFETY: the instruction's bytes, which the processor fetched.
++        unsafe { std::ptr::copy_nonoverlapping(at as *const u8, old.as_mut_ptr(), n) };
++        // Remembered before the bytes change, so that a thread reading them
++        // after resumes ([`resumes`]).
++        if !remember_in(state.tried, at, true) {
++            return Err("no slot left to remember it");
++        }
++        // SAFETY: `start..start + width` holds the site, in an image's code.
++        let written =
++            unsafe { exchange(start, width, (at - start) as usize, &old[..n], &new[..n]) };
++        if written.is_err() {
++            forget_patch_in(state.tried, at);
++        }
++        written
++    }
++
++    fn in_image_code(at: u64) -> bool {
++        // SAFETY: MEMORY_BASIC_INFORMATION is plain data.
++        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
++        // SAFETY: `info` is a writable MEMORY_BASIC_INFORMATION.
++        let got = unsafe {
++            VirtualQuery(
++                at as *const _,
++                &mut info,
++                size_of::<MEMORY_BASIC_INFORMATION>(),
++            )
++        };
++        got != 0
++            && info.Type == MEM_IMAGE
++            && matches!(
++                info.Protect & 0xFF,
++                PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY
++            )
++    }
++
++    /// Replaces `old` with `new` at `offset` in the aligned `width` bytes at
++    /// `start`, in one compare-exchange.
++    ///
++    /// # Safety
++    /// `start..start + width` is code of the process.
++    unsafe fn exchange(
++        start: u64,
++        width: usize,
++        offset: usize,
++        old: &[u8],
++        new: &[u8],
++    ) -> Result<(), &'static str> {
++        use std::sync::atomic::Ordering::SeqCst;
++        let word = start as *mut u8;
++        let mut was = 0;
++        // SAFETY: code of the process (whole pages are protected).
++        if unsafe { VirtualProtect(word.cast(), width, PAGE_EXECUTE_READWRITE, &mut was) } == 0 {
++            return Err("its protection cannot be changed");
++        }
++        let swap = |now: u128, next: u128| -> u128 {
++            if width == 8 {
++                // SAFETY: aligned, mapped and now writable.
++                let cell = unsafe { AtomicU64::from_ptr(word.cast()) };
++                u128::from(
++                    cell.compare_exchange(now as u64, next as u64, SeqCst, SeqCst)
++                        .unwrap_or_else(|v| v),
++                )
++            } else {
++                // SAFETY: as above, aligned to 16.
++                unsafe { std::arch::x86_64::cmpxchg16b(word.cast(), now, next, SeqCst, SeqCst) }
++            }
++        };
++        // Exchanging 0 for 0 reads the span whole.
++        let now = swap(0, 0);
++        let mut bytes = now.to_le_bytes();
++        let result = if bytes[offset..offset + old.len()] != *old {
++            Err("its bytes are not the instruction's")
++        } else {
++            bytes[offset..offset + new.len()].copy_from_slice(new);
++            if swap(now, u128::from_le_bytes(bytes)) == now {
++                Ok(())
++            } else {
++                Err("its bytes changed meanwhile")
++            }
++        };
++        // SAFETY: restoring the protection found; flushing what changed.
++        unsafe {
++            VirtualProtect(word.cast(), width, was, &mut was);
++            FlushInstructionCache(GetCurrentProcess(), word.cast(), width);
++        }
++        result
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::{EPILOG, PROLOG, SLOT, layout, site_bytes, span};
++
++    #[test]
++    fn a_site_becomes_a_call_and_a_nop_of_its_length() {
++        assert_eq!(
++            site_bytes(0x1234, 6),
++            Some([0xE8, 0x34, 0x12, 0, 0, 0x90, 0, 0])
++        );
++        assert_eq!(
++            site_bytes(-5, 7),
++            Some([0xE8, 0xFB, 0xFF, 0xFF, 0xFF, 0x66, 0x90, 0])
++        );
++        assert_eq!(site_bytes(0, 5), None);
++        assert_eq!(site_bytes(0, 8), None);
++    }
++
++    #[test]
++    fn a_span_holds_the_site_or_there_is_none() {
++        assert_eq!(span(0x1000, 7), Some((0x1000, 8)));
++        assert_eq!(span(0x1003, 6), Some((0x1000, 16)));
++        assert_eq!(span(0x1006, 6), Some((0x1000, 16)));
++        assert_eq!(span(0x100A, 6), Some((0x1008, 8)));
++        assert_eq!(span(0x100B, 6), None);
++    }
++
++    #[test]
++    fn fields_past_bit_63_are_left_to_emulation() {
++        assert!(layout(1, 2, 16, 56).is_none());
++        assert!(layout(1, 2, 0, 1).is_none());
++        assert!(layout(1, 2, 0, 0).is_some());
++        assert!(layout(16, 2, 8, 0).is_none());
++    }
++
++    /// The unwind data says what the thunk does to the stack: 16 bytes
++    /// allocated by a 5-byte prolog, nothing at the `ret`.
++    #[test]
++    fn the_unwind_data_matches_the_prolog() {
++        for (dst, src) in [(1, 2), (9, 14), (0, 0)] {
++            let slot = layout(dst, src, 8, 0).expect("a thunk");
++            assert_eq!(slot.bytes[..5], PROLOG);
++            assert_eq!(slot.bytes[slot.ret], 0xC3);
++            assert_eq!(slot.bytes[slot.ret - 5..slot.ret], EPILOG);
++            assert_eq!(
++                slot.bytes[slot.unwind..slot.unwind + 8],
++                [0x01, 5, 1, 0, 5, 0x12, 0, 0]
++            );
++            assert_eq!(
++                slot.bytes[slot.unwind_ret..slot.unwind_ret + 4],
++                [0x01, 0, 0, 0]
++            );
++            assert_eq!(
++                (slot.unwind % 4, slot.unwind_ret % 4, slot.functions % 4),
++                (0, 0, 0)
++            );
++            assert!(slot.functions + 24 <= SLOT);
++        }
++    }
++
++    /// Runs each thunk natively, for the title's fields and the edges, with
++    /// register pairs across xmm0..xmm15, against the emulator's `insertq`:
++    /// every other XMM register, the flags and the stack pointer unchanged.
++    #[cfg(all(windows, target_arch = "x86_64"))]
++    #[test]
++    fn thunks_do_what_the_emulator_does_and_keep_everything_else() {
++        use std::arch::x86_64::__m128i;
++        use windows_sys::Win32::System::Memory::{
++            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree,
++        };
++        // The title's fields (1.0.2.1), a whole quadword, and the edges.
++        let fields = [
++            (8u8, 0u8),
++            (0x18, 0),
++            (0x10, 0x10),
++            (0x10, 0x30),
++            (8, 8),
++            (8, 0x10),
++            (8, 0x18),
++            (0, 0),
++            (1, 63),
++            (63, 1),
++        ];
++        // (dst, src): the title's, src == dst, and REX on either side.
++        let pairs = [
++            (1usize, 2usize),
++            (0, 0),
++            (9, 7),
++            (14, 13),
++            (0, 1),
++            (8, 12),
++            (5, 5),
++            (15, 0),
++        ];
++        let (d0, s0) = (0x0123_4567_89AB_CDEFu64, 0xFEDC_BA98_7654_3210u64);
++        // SAFETY: one RWX test page.
++        let page = unsafe {
++            VirtualAlloc(
++                std::ptr::null(),
++                4096,
++                MEM_COMMIT | MEM_RESERVE,
++                PAGE_EXECUTE_READWRITE,
++            )
++        } as *mut u8;
++        assert!(!page.is_null());
++        let m = |v: [u64; 2]| -> __m128i {
++            // SAFETY: both are 16 bytes of plain data.
++            unsafe { std::mem::transmute(v) }
++        };
++        let back = |v: __m128i| -> [u64; 2] {
++            // SAFETY: as above.
++            unsafe { std::mem::transmute(v) }
++        };
++        for &(len, index) in &fields {
++            for &(dst, src) in &pairs {
++                let slot = layout(dst, src, len, index).expect("a thunk");
++                // SAFETY: the slot fits the page.
++                unsafe {
++                    std::ptr::copy_nonoverlapping(slot.bytes.as_ptr(), page, slot.bytes.len())
++                };
++                let mut regs = [[0u64; 2]; 16];
++                for (r, v) in regs.iter_mut().enumerate() {
++                    *v = [0x0101_0101_0101_0101 * (r as u64 + 1), !(r as u64)];
++                }
++                regs[src] = [s0, 0x7777];
++                if dst != src {
++                    regs[dst] = [d0, 0x5555];
++                }
++                let want = super::super::insertq(regs[dst][0], regs[src][0], len, index);
++                let mut x = regs.map(m);
++                let (flags_in, flags_out, rsp_in, rsp_out): (u64, u64, u64, u64);
++                // SAFETY: the thunk is called, uses 16 bytes of stack below
++                // its return address, and returns.
++                unsafe {
++                    std::arch::asm!(
++                        "stc",
++                        "pushfq", "pop {fi}",
++                        "mov {ri}, rsp",
++                        "call {thunk}",
++                        "mov {ro}, rsp",
++                        "pushfq", "pop {fo}",
++                        thunk = in(reg) page,
++                        fi = out(reg) flags_in, fo = out(reg) flags_out,
++                        ri = out(reg) rsp_in, ro = out(reg) rsp_out,
++                        inout("xmm0") x[0], inout("xmm1") x[1], inout("xmm2") x[2], inout("xmm3") x[3],
++                        inout("xmm4") x[4], inout("xmm5") x[5], inout("xmm6") x[6], inout("xmm7") x[7],
++                        inout("xmm8") x[8], inout("xmm9") x[9], inout("xmm10") x[10], inout("xmm11") x[11],
++                        inout("xmm12") x[12], inout("xmm13") x[13], inout("xmm14") x[14], inout("xmm15") x[15],
++                    );
++                }
++                for (r, v) in x.into_iter().map(back).enumerate() {
++                    let expected = if r == dst { [want, 0] } else { regs[r] };
++                    assert_eq!(
++                        v, expected,
++                        "xmm{r} after insertq xmm{dst}, xmm{src}, {len}, {index}"
++                    );
++                }
++                assert_eq!(flags_out, flags_in, "flags");
++                assert_eq!(rsp_out, rsp_in, "stack pointer");
++            }
++        }
++        // SAFETY: frees the test page.
++        unsafe { VirtualFree(page as _, 0, MEM_RELEASE) };
++    }
++
++    #[cfg(windows)]
++    #[test]
++    fn tried_table_updates_in_place_and_stops_at_capacity() {
++        use super::host::{forget_patch_in, has_free_slot_in, remember_in, tried_in};
++        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++
++        let table = [const { AtomicU64::new(0) }; 4];
++        let count_used = || table.iter().filter(|s| s.load(Relaxed) != 0).count();
++
++        // Address 0 must never collide with the empty-slot sentinel.
++        assert_eq!(tried_in(&table, 0), None);
++        assert!(!remember_in(&table, 0, true));
++        assert_eq!(count_used(), 0);
++
++        // Simulate `replace_with` recording `patched = true`, rolling back on
++        // `exchange` error (`forget_patch_in`), and `patch` recording `false`:
++        // must reuse the same slot instead of consuming a second one.
++        let addr1 = 0x1_4000_1000u64;
++        assert!(remember_in(&table, addr1, true));
++        assert_eq!(tried_in(&table, addr1), Some(true));
++        assert_eq!(count_used(), 1);
++
++        forget_patch_in(&table, addr1);
++        assert_eq!(tried_in(&table, addr1), Some(false));
++        assert_eq!(count_used(), 1);
++
++        assert!(remember_in(&table, addr1, false));
++        assert_eq!(tried_in(&table, addr1), Some(false));
++        assert_eq!(count_used(), 1);
++
++        // Fill remaining slots to capacity; a fifth address is rejected cleanly.
++        for addr in [0x1_4000_2000u64, 0x1_4000_3000, 0x1_4000_4000] {
++            assert!(has_free_slot_in(&table));
++            assert!(remember_in(&table, addr, true));
++        }
++        assert!(!has_free_slot_in(&table));
++        assert_eq!(count_used(), 4);
++        assert!(!remember_in(&table, 0x1_4000_5000, true));
++        assert_eq!(tried_in(&table, 0x1_4000_5000), None);
++        // Existing entries remain intact and updatable in place.
++        assert!(remember_in(&table, 0x1_4000_2000, false));
++        assert_eq!(tried_in(&table, 0x1_4000_2000), Some(false));
++    }
++
++    #[cfg(windows)]
++    #[test]
++    fn replace_rejects_full_table_and_bad_length_before_placing() {
++        use super::host::{Pool, State, remember_in, replace_with};
++        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++
++        fn anchor() {}
++        // 16-byte aligned address inside this image's executable `.text` page.
++        let at = (anchor as *const () as usize as u64) & !0xF;
++
++        // An 8-byte span fits `span(at, 8)` and passes `in_image_code` + `layout`,
++        // but must fail length validation BEFORE allocating a thunk slot/page.
++        let pool = Pool::new();
++        let empty = [const { AtomicU64::new(0) }; 2];
++        let state = State {
++            pool: &pool,
++            tried: &empty,
++        };
++        // SAFETY: `at` is inside this image's `.text`; fails before reading or writing it.
++        let err = unsafe { replace_with(&state, at, at + 8, 1, 2, 8, 0) }.unwrap_err();
++        assert_eq!(err, "not 6 or 7 bytes");
++        assert_eq!(pool.page.load(Relaxed), 0);
++        assert_eq!(pool.used.load(Relaxed), 0);
++
++        // A full `tried` table must also bail BEFORE calling `place`, preventing
++        // unbounded page and `RtlAddFunctionTable` leaks on sites past `SITES`.
++        let full = [const { AtomicU64::new(0) }; 2];
++        assert!(remember_in(&full, 0x1_4000_1000, true));
++        assert!(remember_in(&full, 0x1_4000_2000, true));
++        let full_state = State {
++            pool: &pool,
++            tried: &full,
++        };
++        // SAFETY: `at` is inside this image's `.text`; fails before placing or patching.
++        let err = unsafe { replace_with(&full_state, at, at + 6, 1, 2, 8, 0) }.unwrap_err();
++        assert_eq!(err, "no slot left to remember it");
++        assert_eq!(pool.page.load(Relaxed), 0);
++        assert_eq!(pool.used.load(Relaxed), 0);
++    }
++
++    /// Placing additional thunks into a live thunk page must never drop execute
++    /// permission from earlier thunks that another thread is actively calling.
++    #[cfg(all(windows, target_arch = "x86_64"))]
++    #[test]
++    fn placing_more_thunks_keeps_existing_thunks_executable_concurrently() {
++        use super::host::Pool;
++        use std::arch::x86_64::__m128i;
++        use std::sync::Arc;
++        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
++        use windows_sys::Win32::System::Diagnostics::Debug::{
++            IMAGE_RUNTIME_FUNCTION_ENTRY, RtlDeleteFunctionTable,
++        };
++        use windows_sys::Win32::System::Memory::{
++            MEM_RELEASE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, VirtualFree, VirtualQuery,
++        };
++
++        let protect_of = |addr: u64| -> u32 {
++            // SAFETY: plain zeroed query struct.
++            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
++            // SAFETY: querying our live thunk page.
++            let got = unsafe {
++                VirtualQuery(
++                    addr as *const _,
++                    &mut info,
++                    size_of::<MEMORY_BASIC_INFORMATION>(),
++                )
++            };
++            assert_ne!(got, 0);
++            info.Protect
++        };
++
++        let anchor = placing_more_thunks_keeps_existing_thunks_executable_concurrently
++            as *const () as usize as u64;
++        let pool = Pool::new();
++        let slot0 = layout(1, 2, 8, 0x18).expect("slot0");
++        // SAFETY: serialized access to `pool`.
++        let thunk0 = unsafe { pool.place(anchor, &slot0) }.expect("first thunk");
++        let page0 = pool.page.load(Ordering::Relaxed);
++        assert_eq!(thunk0, page0);
++        assert_eq!(protect_of(page0), PAGE_EXECUTE_READ);
++
++        let mut registered = vec![(thunk0 + slot0.functions as u64) as *mut IMAGE_RUNTIME_FUNCTION_ENTRY];
++
++        let stop = Arc::new(AtomicBool::new(false));
++        let calls = Arc::new(AtomicU64::new(0));
++        let worker_stop = Arc::clone(&stop);
++        let worker_calls = Arc::clone(&calls);
++
++        let worker = std::thread::spawn(move || {
++            let d0 = 0x0123_4567_89AB_CDEFu64;
++            let s0 = 0xFEDC_BA98_7654_3210u64;
++            let want = super::super::insertq(d0, s0, 8, 0x18);
++            while !worker_stop.load(Ordering::Acquire) {
++                // SAFETY: plain 16-byte values.
++                let mut x1: __m128i = unsafe { std::mem::transmute([d0, 0x5555u64]) };
++                let x2: __m128i = unsafe { std::mem::transmute([s0, 0x7777u64]) };
++                // SAFETY: `thunk0` stays live and executable until `worker` joins.
++                unsafe {
++                    std::arch::asm!(
++                        "call {thunk}",
++                        thunk = in(reg) thunk0,
++                        inout("xmm1") x1,
++                        in("xmm2") x2,
++                    );
++                }
++                // SAFETY: plain 16-byte value.
++                let got: [u64; 2] = unsafe { std::mem::transmute(x1) };
++                assert_eq!(got, [want, 0]);
++                worker_calls.fetch_add(1, Ordering::Relaxed);
++            }
++        });
++
++        // Wait until the worker is actively hammering `thunk0` on `page0`.
++        while calls.load(Ordering::Relaxed) < 1_000 {
++            std::thread::yield_now();
++        }
++
++        // Fill the remaining 31 slots of `page0` while `worker` executes `thunk0`.
++        for i in 1..(4096 / SLOT) {
++            let before = calls.load(Ordering::Relaxed);
++            let slot = layout(1, 2, 8, ((i % 7) * 8) as u8).expect("slot");
++            // SAFETY: serialized access to `pool`.
++            let thunk = unsafe { pool.place(anchor, &slot) }.expect("reuse thunk page");
++            assert_eq!(thunk, page0 + (i * SLOT) as u64);
++            assert_eq!(pool.page.load(Ordering::Relaxed), page0);
++            assert_eq!(pool.used.load(Ordering::Relaxed), ((i + 1) * SLOT) as u64);
++            assert_eq!(protect_of(page0), PAGE_EXECUTE_READ);
++            registered.push((thunk + slot.functions as u64) as *mut IMAGE_RUNTIME_FUNCTION_ENTRY);
++            while calls.load(Ordering::Relaxed) == before {
++                std::thread::yield_now();
++            }
++        }
++
++        // The 33rd thunk rolls over cleanly to a second executable page.
++        let slot_next = layout(1, 2, 16, 0).expect("rollover slot");
++        // SAFETY: serialized access to `pool`.
++        let thunk_next = unsafe { pool.place(anchor, &slot_next) }.expect("second thunk page");
++        let page1 = pool.page.load(Ordering::Relaxed);
++        assert_ne!(page1, page0);
++        assert_eq!(thunk_next, page1);
++        assert_eq!(pool.used.load(Ordering::Relaxed), SLOT as u64);
++        assert_eq!(protect_of(page1), PAGE_EXECUTE_READ);
++        registered.push((thunk_next + slot_next.functions as u64) as *mut IMAGE_RUNTIME_FUNCTION_ENTRY);
++
++        stop.store(true, Ordering::Release);
++        worker.join().expect("worker executed thunk0 without fault");
++        assert!(calls.load(Ordering::Relaxed) >= 1_000);
++
++        // SAFETY: worker has joined; remove test function tables before freeing pages.
++        unsafe {
++            for table in registered {
++                RtlDeleteFunctionTable(table);
++            }
++            VirtualFree(page0 as _, 0, MEM_RELEASE);
++            VirtualFree(page1 as _, 0, MEM_RELEASE);
++        }
++    }
++
++    /// What one `insertq` costs emulated (its `#UD` through a vectored
++    /// handler into `console_insn::emulate`, as in the title) and as a call
++    /// to its thunk, on this host. Only meaningful without SSE4a. Run with
++    /// `cargo test -p larp-loader --release -- --ignored --nocapture insertq_cost`.
++    #[cfg(all(windows, target_arch = "x86_64"))]
++    #[test]
++    #[ignore = "a measurement, not a check"]
++    fn insertq_cost_emulated_and_as_a_thunk() {
++        use std::time::Instant;
++        use windows_sys::Win32::Foundation::EXCEPTION_ILLEGAL_INSTRUCTION;
++        use windows_sys::Win32::System::Diagnostics::Debug::{
++            AddVectoredExceptionHandler, EXCEPTION_POINTERS, RemoveVectoredExceptionHandler,
++        };
++        use windows_sys::Win32::System::Memory::{
++            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree,
++        };
++        unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
++            // SAFETY: the system passes the exception being dispatched.
++            unsafe {
++                if (*(*info).ExceptionRecord).ExceptionCode != EXCEPTION_ILLEGAL_INSTRUCTION {
++                    return 0;
++                }
++                super::super::emulate(&mut *(*info).ContextRecord)
++            }
++        }
++        let sse4a = std::arch::x86_64::__cpuid(0x8000_0001).ecx & 1 << 6 != 0;
++        if sse4a {
++            eprintln!("insertq cost: this host has SSE4a, nothing faults");
++            return;
++        }
++        // SAFETY: one RWX test page.
++        let page = unsafe { VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) }
++            as *mut u8;
++        assert!(!page.is_null());
++        // The title's `insertq xmm1, xmm2, 8, 0x18` (as at +0x55B1811, there xmm1, xmm1), then `ret`.
++        let site: [u8; 7] = [0xF2, 0x0F, 0x78, 0xCA, 0x08, 0x18, 0xC3];
++        let slot = layout(1, 2, 8, 0x18).expect("a thunk");
++        // SAFETY: both fit the page: the site at 0, the thunk at 0x100.
++        unsafe {
++            std::ptr::copy_nonoverlapping(site.as_ptr(), page, site.len());
++            std::ptr::copy_nonoverlapping(slot.bytes.as_ptr(), page.add(0x100), slot.bytes.len());
++        }
++        let run = |target: u64, n: u32| -> f64 {
++            let start = Instant::now();
++            for _ in 0..n {
++                // SAFETY: each target is a callable leaf ending in `ret`; xmm1 and xmm2 are declared clobbered.
++                unsafe {
++                    std::arch::asm!("call {t}", t = in(reg) target, out("xmm1") _, out("xmm2") _);
++                }
++            }
++            start.elapsed().as_secs_f64() * 1e9 / f64::from(n)
++        };
++        // SAFETY: first in the chain, removed below.
++        let veh = unsafe { AddVectoredExceptionHandler(1, Some(handler)) };
++        assert!(!veh.is_null());
++        let (emulated, thunk) = (page as u64, page as u64 + 0x100);
++        run(emulated, 1_000);
++        run(thunk, 100_000);
++        for round in 1..=5 {
++            let e = run(emulated, 20_000);
++            let t = run(thunk, 2_000_000);
++            eprintln!("insertq cost round {round}: emulated {e:.0} ns, thunk {t:.2} ns, {:.0}x", e / t);
++        }
++        // SAFETY: the handler added above; the test page.
++        unsafe {
++            RemoveVectoredExceptionHandler(veh);
++            VirtualFree(page as _, 0, MEM_RELEASE);
++        }
++    }
++}
+diff --git a/crates/larp-loader/src/crash.rs b/crates/larp-loader/src/crash.rs
+index d44b62f..64f35bd 100644
+--- a/crates/larp-loader/src/crash.rs
++++ b/crates/larp-loader/src/crash.rs
+@@ -112,6 +112,7 @@ pub fn report_unhandled_crashes() {
+ 
+ /// Installs the handlers; call once before running title code.
+ pub fn report_crashes() {
++    crate::console_insn::configure();
+     // SAFETY: the handler stays valid for the process lifetime.
+     unsafe { AddVectoredExceptionHandler(0, Some(handler)) };
+     // The title later installs its own filter and calls report_unhandled first.
+diff --git a/crates/larp-loader/src/threads.rs b/crates/larp-loader/src/threads.rs
+index 4745a29..eec0bd0 100644
+--- a/crates/larp-loader/src/threads.rs
++++ b/crates/larp-loader/src/threads.rs
+@@ -214,6 +214,18 @@ fn end_other_threads(keep: &[u32]) {
+     }
+ }
+ 
++/// Whether the `len` bytes at `at` lie in a code section of a title image.
++/// None when the list is in use: the exception handler asks, and must not
++/// wait.
++pub(crate) fn in_title_code(at: usize, len: u32) -> Option<bool> {
++    let images = match IMAGES.try_lock() {
++        Ok(images) => images,
++        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
++        Err(std::sync::TryLockError::WouldBlock) => return None,
++    };
++    Some(images.iter().any(|m| m.image.holds_code(at, len)))
++}
++
+ pub(crate) fn unmapped(base: usize) {
+     images().retain(|m| m.image.base() != base);
+ }
+diff --git a/crates/larp-loader/src/windows.rs b/crates/larp-loader/src/windows.rs
+index cc90a38..599b28b 100644
+--- a/crates/larp-loader/src/windows.rs
++++ b/crates/larp-loader/src/windows.rs
+@@ -323,6 +323,14 @@ impl LoadedImage {
+             .map(|section| section.characteristics & SCN_MEM_EXECUTE != 0)
+     }
+ 
++    /// Whether the `len` bytes at the address `at` lie in one of the image's
++    /// code sections.
++    pub(crate) fn holds_code(&self, at: usize, len: u32) -> bool {
++        at.checked_sub(self.base())
++            .and_then(|rva| u32::try_from(rva).ok())
++            .is_some_and(|rva| self.in_code(rva, len) == Some(true))
++    }
++
+     fn pointer_slot(&self, rva: u32) -> Result<*mut usize, SlotError> {
+         if !rva
+             .checked_add(8)
