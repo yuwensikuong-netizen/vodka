@@ -56,7 +56,7 @@ jobs:
               throw "Shader cache safety gate failed: crates/larp-shader modified: $shaderDirty"
             }
 
-            $zh = [System.IO.File]::ReadAllText('crates/larp-gpu/src/overlay/zh.rs', [System.Text.UTF8Encoding]::new($false))
+            $zh = Get-Content -Raw -Encoding utf8 'crates/larp-gpu/src/overlay/zh.rs'
             foreach ($anchor in @(
               '"Render" => "渲染",',
               '"1% low" => "1% 低帧",',
@@ -74,6 +74,7 @@ jobs:
           }
 
       - name: Verify Rust toolchain, DXC, and Alder Lake target features (no AVX-512)
+        working-directory: build-src
         run: |
           $ErrorActionPreference = 'Stop'
           rustc --version
@@ -114,7 +115,9 @@ jobs:
             -p larp-core -p larp-loader -p larp-pipeline -p larp-formats `
             -p larp-deflate -p larp-opus `
             -p larp-gpu -p larp-shader -p larp-hle -p larp-game -p larp-ultrawide
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p larp
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build release vodka.exe (Alder Lake + Fat LTO + CGU=1)
         working-directory: build-src
@@ -131,6 +134,7 @@ jobs:
           $env:VODKA_BUILD_ID = $buildId
 
           cargo build --locked --release -p larp
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           New-Item -ItemType Directory -Path ../dist -Force | Out-Null
           Copy-Item target/release/vodka.exe ../dist/vodka.exe -Force
