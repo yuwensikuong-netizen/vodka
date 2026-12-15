@@ -113,9 +113,10 @@ jobs:
           CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-cpu=x86-64"
         run: |
           $ErrorActionPreference = 'Stop'
-          # Avoid GitHub runner 8.3 short TEMP path (RUNNER~1) which fails canonical path checks in dlss::nr::runtime tests
-          $ciTmp = Join-Path (Get-Location).Path 'ci-tmp'
+          # Avoid GitHub runner 8.3 short TEMP path (RUNNER~1) AND stay outside the repo tree
+          $ciTmp = Join-Path $env:RUNNER_TEMP 'vodka-ci-tmp'
           New-Item -ItemType Directory -Force -Path $ciTmp | Out-Null
+          $ciTmp = (Get-Item -LiteralPath $ciTmp).FullName
           $env:TEMP = $ciTmp
           $env:TMP = $ciTmp
 
